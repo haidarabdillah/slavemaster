@@ -52,6 +52,7 @@
       font-size: 13px;
       font-family: inherit;
       transition: background 0.15s;
+      min-height: 36px;
     }
     #btn-refresh:hover { background: #252538; }
 
@@ -96,6 +97,60 @@
     #card-cooldown .card-value { color: #FFD200; }
     #card-finished .card-value { color: #DC3C3C; }
 
+    /* Filter bar */
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    #filter-search {
+      flex: 1 1 220px;
+      min-width: 0;
+      background: #16161E;
+      border: 1px solid #2A2A3A;
+      color: #E0E0E8;
+      border-radius: 6px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-family: inherit;
+      min-height: 44px;
+    }
+    #filter-search::placeholder { color: #666677; }
+    #filter-search:focus { outline: none; border-color: #1E96FF; }
+    #filter-status {
+      background: #16161E;
+      border: 1px solid #2A2A3A;
+      color: #E0E0E8;
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 14px;
+      font-family: inherit;
+      min-height: 44px;
+      cursor: pointer;
+    }
+    #filter-status:focus { outline: none; border-color: #1E96FF; }
+    #filter-clear {
+      background: #1E2030;
+      color: #E0E0E8;
+      border: 1px solid #2A2A3A;
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-size: 13px;
+      font-family: inherit;
+      cursor: pointer;
+      min-height: 44px;
+      transition: background 0.15s;
+    }
+    #filter-clear:hover { background: #252538; }
+    #filter-count {
+      font-size: 12px;
+      color: #888899;
+      margin-left: auto;
+      white-space: nowrap;
+    }
+
     /* Table wrapper */
     .table-wrapper {
       overflow-x: auto;
@@ -131,7 +186,6 @@
       padding: 12px 14px;
       vertical-align: top;
     }
-
     /* Status badge */
     .badge {
       display: inline-block;
@@ -145,7 +199,6 @@
     .badge-cooldown { background: #FFD20022; color: #FFD200; border: 1px solid #FFD20044; }
     .badge-so       { background: #DC3C3C22; color: #DC3C3C; border: 1px solid #DC3C3C44; }
     .badge-equity   { background: #1E96FF22; color: #1E96FF; border: 1px solid #1E96FF44; }
-
     /* Online dot */
     .online-dot {
       display: inline-block;
@@ -158,41 +211,131 @@
     .dot-online  { background: #00DC64; box-shadow: 0 0 5px #00DC6480; }
     .dot-offline { background: #DC3C3C; }
     .online-label { font-size: 11px; vertical-align: middle; }
-
     /* Account cell */
-    .account-cell { min-width: 200px; }
+    .account-cell { min-width: 200px; max-width: 260px; }
     .acct-id   { font-weight: 700; color: #E0E0E8; font-size: 13px; margin-bottom: 3px; }
-    .acct-name { color: #AAAABC; font-size: 12px; margin-bottom: 2px; }
-    .acct-meta { color: #666677; font-size: 11px; line-height: 1.6; }
+    .acct-name { color: #AAAABC; font-size: 12px; margin-bottom: 2px; word-break: break-word; }
+    .acct-meta { color: #666677; font-size: 11px; line-height: 1.6; word-break: break-word; }
     .acct-stats { margin-top: 5px; font-size: 12px; color: #AAAABC; }
-
     /* Duration */
     .duration { color: #888899; font-size: 12px; white-space: nowrap; }
-
     /* Reset button */
     .btn-reset {
       background: #FFD200;
       color: #0F0F14;
       border: none;
       cursor: pointer;
-      padding: 4px 10px;
+      padding: 8px 14px;
       border-radius: 4px;
       font-size: 12px;
       font-weight: 600;
       font-family: inherit;
+      min-height: 36px;
       transition: opacity 0.15s;
     }
     .btn-reset:hover { opacity: 0.85; }
-
     .empty-row td {
       text-align: center;
       color: #666677;
       padding: 32px;
     }
+
+    /* ------------------------------------------------------------------ */
+    /* Mobile layout (max-width 768px)                                    */
+    /* ------------------------------------------------------------------ */
+    @media (max-width: 768px) {
+      body { padding: 14px; }
+
+      .header { margin-bottom: 20px; }
+      .header h1 { font-size: 19px; }
+
+      #btn-refresh {
+        min-height: 44px;
+        padding: 10px 18px;
+        font-size: 14px;
+      }
+
+      /* Summary cards: 2x2 */
+      .cards {
+        grid-template-columns: repeat(2, 1fr);
+        gap: 10px;
+        margin-bottom: 20px;
+      }
+      .card { padding: 14px 16px; }
+      .card-value { font-size: 26px; }
+
+      /* Filter bar: full width, stacked naturally */
+      .filter-bar { gap: 8px; }
+      #filter-search { flex-basis: 100%; }
+      #filter-count { margin-left: 0; flex-basis: 100%; }
+
+      /* Table becomes cards: each row is a card, each td a labeled block */
+      .table-wrapper {
+        overflow-x: visible;
+        border: none;
+      }
+      table, thead, tbody, tr, td {
+        display: block;
+        width: 100%;
+      }
+      table { border-collapse: collapse; }
+      thead { display: none; }
+      tbody tr {
+        background: #16161E;
+        border: 1px solid #1E1E2A;
+        border-radius: 10px;
+        margin-bottom: 12px;
+        padding: 8px 0;
+        overflow: hidden;
+      }
+      tbody tr:hover { background: #16161E; }
+      td {
+        border: none;
+        padding: 10px 16px;
+        font-size: 14px;
+      }
+      td[data-label]::before {
+        content: attr(data-label);
+        display: block;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.7px;
+        color: #888899;
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      /* Master and slave accounts: two stacked sub-cards */
+      td.cell-account { padding: 10px 16px; }
+      .account-cell {
+        min-width: 0;
+        max-width: none;
+        background: #0F0F14;
+        border: 1px solid #1A1A24;
+        border-radius: 8px;
+        padding: 10px 12px;
+      }
+      .acct-id { font-size: 15px; }
+      .acct-name { font-size: 13px; }
+      .acct-meta { font-size: 12px; }
+      .acct-stats { font-size: 13px; }
+      .duration { white-space: normal; }
+      .btn-reset {
+        min-height: 44px;
+        padding: 12px 20px;
+        font-size: 14px;
+        width: 100%;
+      }
+      td.cell-aksi { padding: 10px 16px 14px; }
+      .empty-row td { padding: 24px; }
+    }
+
+    /* Very small screens: 1 column cards */
+    @media (max-width: 400px) {
+      .cards { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-
   <div class="header">
     <h1>SyncEA Dashboard</h1>
     <div class="header-right">
@@ -200,9 +343,7 @@
       <button id="btn-refresh">&#10227; Refresh</button>
     </div>
   </div>
-
   <div id="error-msg"></div>
-
   <div class="cards">
     <div class="card" id="card-total">
       <div class="card-label">Total Pairs</div>
@@ -220,6 +361,19 @@
       <div class="card-label">Finished</div>
       <div class="card-value">-</div>
     </div>
+  </div>
+
+  <div class="filter-bar">
+    <input type="search" id="filter-search" placeholder="Cari: MT5 ID, nama akun, broker, server, IP..." autocomplete="off" />
+    <select id="filter-status">
+      <option value="all">All Status</option>
+      <option value="running">Running</option>
+      <option value="cooldown">Cooldown</option>
+      <option value="finished_so">Finished SO</option>
+      <option value="finished_equity">Finished Equity</option>
+    </select>
+    <button id="filter-clear">&#10005; Clear</button>
+    <span id="filter-count">-</span>
   </div>
 
   <div class="table-wrapper">
@@ -241,8 +395,45 @@
       </tbody>
     </table>
   </div>
-
   <script>
+    // ------------------------------------------------------------------
+    // Filter state (survives auto-refresh: values are read on each render)
+    // ------------------------------------------------------------------
+    let allPairs = [];
+    const searchEl  = document.getElementById('filter-search');
+    const statusEl  = document.getElementById('filter-status');
+    const countEl   = document.getElementById('filter-count');
+    const clearEl   = document.getElementById('filter-clear');
+
+    function matchSearch(p, q) {
+      if (!q) return true;
+      const fields = [
+        String(p.master_id || ''),
+        String(p.slave_id || ''),
+        p.master.account_name || '',
+        p.slave.account_name  || '',
+        p.master.broker       || '',
+        p.slave.broker        || '',
+        p.master.broker_server|| '',
+        p.slave.broker_server || '',
+        p.master.ip_address   || '',
+        p.slave.ip_address    || ''
+      ];
+      const needle = q.toLowerCase();
+      return fields.some(f => f.toLowerCase().includes(needle));
+    }
+    function matchStatus(p, s) {
+      if (!s || s === 'all') return true;
+      return p.status === s;
+    }
+    function applyFilters() {
+      const q = searchEl.value.trim();
+      const s = statusEl.value;
+      const result = allPairs.filter(p => matchSearch(p, q) && matchStatus(p, s));
+      countEl.textContent = `${result.length} dari ${allPairs.length} pair`;
+      return result;
+    }
+
     function formatDuration(startedAt, finishedAt) {
       const start = new Date(startedAt);
       const end   = finishedAt ? new Date(finishedAt) : new Date();
@@ -257,7 +448,6 @@
       parts.push(m + 'm');
       return parts.join(' ');
     }
-
     function formatTime(isoStr) {
       if (!isoStr) return '-';
       try {
@@ -266,13 +456,11 @@
           .replace(',', '') + ' UTC';
       } catch (e) { return isoStr; }
     }
-
     function onlineBadge(online) {
       const cls  = online ? 'dot-online' : 'dot-offline';
       const text = online ? 'Online' : 'Offline';
       return `<span class="online-dot ${cls}"></span><span class="online-label">${text}</span>`;
     }
-
     function accountCell(acct) {
       return `
         <div class="account-cell">
@@ -290,7 +478,6 @@
           </div>
         </div>`;
     }
-
     function statusBadge(status) {
       switch (status) {
         case 'running':        return '<span class="badge badge-running">Running</span>';
@@ -300,63 +487,61 @@
         default:               return `<span class="badge">${status}</span>`;
       }
     }
-
+    function esc(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function renderPairs(pairs) {
+      const tbody = document.getElementById('pairs-tbody');
+      if (!pairs || pairs.length === 0) {
+        const hasFilter = searchEl.value.trim() !== '' || statusEl.value !== 'all';
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="8">${hasFilter ? 'Tidak ada pair yang cocok dengan filter.' : 'Belum ada pair session.'}</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = pairs.map(p => {
+        const cooldownInfo = p.status === 'cooldown'
+          ? `${p.cooldown_days}d / ${p.available_at || '-'}`
+          : (p.status === 'running' ? `${p.cooldown_days}d` : '-');
+        const finishReason = p.finish_reason
+          ? p.finish_reason.toUpperCase()
+          : '-';
+        const resetBtn = p.status === 'cooldown'
+          ? `<button class="btn-reset" data-master-id="${esc(p.master_id)}" data-slave-id="${esc(p.slave_id)}">Reset Cooldown</button>`
+          : '';
+        return `<tr>
+          <td data-label="Status">${statusBadge(p.status)}</td>
+          <td data-label="Master" class="cell-account">${accountCell(p.master)}</td>
+          <td data-label="Slave" class="cell-account">${accountCell(p.slave)}</td>
+          <td data-label="Started" style="white-space:nowrap;font-size:12px;color:#AAAABC">${formatTime(p.started_at)}</td>
+          <td data-label="Duration" class="duration">${formatDuration(p.started_at, p.finished_at)}</td>
+          <td data-label="Finish Reason" style="font-size:12px;color:#AAAABC">${finishReason}</td>
+          <td data-label="Cooldown / Available" style="font-size:12px;color:#AAAABC">${cooldownInfo}</td>
+          <td data-label="Aksi" class="cell-aksi">${resetBtn}</td>
+        </tr>`;
+      }).join('');
+    }
     async function loadData() {
       const errorEl = document.getElementById('error-msg');
       try {
         const resp = await fetch('/dashboard-data');
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         const data = await resp.json();
-
         errorEl.style.display = 'none';
-
         document.querySelector('#card-total .card-value').textContent   = data.total;
         document.querySelector('#card-running .card-value').textContent  = data.running;
         document.querySelector('#card-cooldown .card-value').textContent = data.cooldown;
         document.querySelector('#card-finished .card-value').textContent = data.finished;
-
-        const tbody = document.getElementById('pairs-tbody');
-        if (!data.pairs || data.pairs.length === 0) {
-          tbody.innerHTML = '<tr class="empty-row"><td colspan="8">Belum ada pair session.</td></tr>';
-        } else {
-          tbody.innerHTML = data.pairs.map(p => {
-            const cooldownInfo = p.status === 'cooldown'
-              ? `${p.cooldown_days}d / ${p.available_at || '-'}`
-              : (p.status === 'running' ? `${p.cooldown_days}d` : '-');
-
-            const finishReason = p.finish_reason
-              ? p.finish_reason.toUpperCase()
-              : '-';
-
-            const resetBtn = p.status === 'cooldown'
-              ? `<button class="btn-reset" onclick="resetCooldown('${p.master_id}','${p.slave_id}')">Reset Cooldown</button>`
-              : '';
-
-            return `<tr>
-              <td>${statusBadge(p.status)}</td>
-              <td>${accountCell(p.master)}</td>
-              <td>${accountCell(p.slave)}</td>
-              <td style="white-space:nowrap;font-size:12px;color:#AAAABC">${formatTime(p.started_at)}</td>
-              <td class="duration">${formatDuration(p.started_at, p.finished_at)}</td>
-              <td style="font-size:12px;color:#AAAABC">${finishReason}</td>
-              <td style="font-size:12px;color:#AAAABC">${cooldownInfo}</td>
-              <td>${resetBtn}</td>
-            </tr>`;
-          }).join('');
-        }
-
+        allPairs = data.pairs || [];
+        renderPairs(applyFilters());
         const now = new Date();
         const hh = String(now.getHours()).padStart(2, '0');
         const mm = String(now.getMinutes()).padStart(2, '0');
         const ss = String(now.getSeconds()).padStart(2, '0');
         document.getElementById('last-updated').textContent = `Last updated: ${hh}:${mm}:${ss}`;
-
       } catch (e) {
         errorEl.textContent = 'Gagal memuat data: ' + e.message;
         errorEl.style.display = 'block';
       }
     }
-
     async function resetCooldown(masterId, slaveId) {
       if (!confirm('Reset cooldown untuk pair ini?')) return;
       try {
@@ -366,9 +551,20 @@
       }
       loadData();
     }
-
+    // Filter events: re-render from cached data (no refetch), so auto-refresh state is kept
+    searchEl.addEventListener('input', () => renderPairs(applyFilters()));
+    statusEl.addEventListener('change', () => renderPairs(applyFilters()));
+    clearEl.addEventListener('click', () => {
+      searchEl.value = '';
+      statusEl.value = 'all';
+      renderPairs(applyFilters());
+    });
+    // Reset Cooldown via event delegation (survives tbody re-render)
+    document.getElementById('pairs-tbody').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.btn-reset');
+      if (btn) resetCooldown(btn.dataset.masterId, btn.dataset.slaveId);
+    });
     document.getElementById('btn-refresh').addEventListener('click', loadData);
-
     loadData();
     setInterval(loadData, 5000);
   </script>
