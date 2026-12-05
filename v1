@@ -1,0 +1,937 @@
+//+------------------------------------------------------------------+
+//|                                                      SyncEA.mq5 |
+//|                                             Build With Haidar    |
+//+------------------------------------------------------------------+
+#property copyright "Build With Haidar"
+#property version   "1.00"
+
+#include <Trade\Trade.mqh>
+
+// ---------------------------------------------------------------------------
+// Enums & Inputs
+// ---------------------------------------------------------------------------
+
+enum ENUM_ROLE {
+   ROLE_MASTER, // Master (Sender)
+   ROLE_SLAVE   // Slave (Receiver)
+};
+
+enum ENUM_MASTER_POSITION {
+   POS_BUY,  // BUY
+   POS_SELL  // SELL
+};
+
+input ENUM_ROLE             InpRole             = ROLE_MASTER;             // Peran EA Ini
+input ENUM_MASTER_POSITION  InpMasterPosition   = POS_BUY;                 // Posisi Master (hanya untuk Master)
+input string                InpMasterID         = "111111";                // ID Akun Master
+input string                InpSlaveID          = "222222";                // ID Akun Slave
+input string                InpBaseUrl          = "http://localhost:8000"; // URL API Bridge
+input int                   InpTimerSec         = 2;                       // Interval ping (detik)
+// --- Feature 4: Split Lot ---
+input bool                  InpSplitEnable      = false;                   // Split Lot (aktif/tidak)
+input double                InpSplitLot         = 0.01;                    // Ukuran lot per split
+// --- Feature 5: Delay Eksekusi Pips ---
+input int                   InpDelayPips        = 0;                       // Delay eksekusi (pips), 0 = langsung
+// --- Feature 6: SL Otomatis & Trailing Stop saat SO ---
+input int                   InpTrailingPips     = 200;                     // Jarak trailing stop (pips)
+
+// ---------------------------------------------------------------------------
+// Global State
+// ---------------------------------------------------------------------------
+
+CTrade trade;
+string g_slave_position = ""; // diisi setelah dapat response dari server
+double g_master_total_lot = 0.0; // total lot Master dari ping terakhir (untuk safety check)
+
+// Feature 6: trailing state per posisi
+// key = ticket, value = harga terbaik yang pernah dicapai (untuk trailing)
+ulong    g_trailing_tickets[];
+double   g_trailing_best_price[];
+bool     g_trailing_active     = false; // aktif setelah lawan SO/close
+datetime g_trailing_activated  = 0;     // timestamp saat trailing diaktifkan (cooldown)
+
+// ---------------------------------------------------------------------------
+// Init / Deinit
+// ---------------------------------------------------------------------------
+
+int OnInit()
+{
+   EventSetTimer(InpTimerSec);
+   PrintFormat("[SyncEA] Aktif sebagai: %s | Master: %s | Slave: %s",
+               EnumToString(InpRole), InpMasterID, InpSlaveID);
+   return INIT_SUCCEEDED;
+}
+
+void OnDeinit(const int reason)
+{
+   EventKillTimer();
+   Comment("");
+}
+
+// ---------------------------------------------------------------------------
+// Timer
+// ---------------------------------------------------------------------------
+
+void OnTimer()
+{
+   if(InpRole == ROLE_MASTER)
+   {
+      DoPingMaster();
+      DoCheckCloseEvents(); // Feature 6: cek event SO/close dari Slave
+   }
+   else
+   {
+      DoPingSlave();
+      DoSlaveCheckPending(); // Feature 3: cek dan eksekusi pending order
+      DoCheckCloseEvents();  // Feature 6: cek event SO/close dari Master
+   }
+
+   // Feature 6: jalankan trailing jika sudah aktif
+   if(g_trailing_active)
+      DoTrailingStop();
+}
+
+// ---------------------------------------------------------------------------
+// OnTradeTransaction: Master mendeteksi order baru dan kirim ke server
+// ---------------------------------------------------------------------------
+
+void OnTradeTransaction(const MqlTradeTransaction &trans,
+                        const MqlTradeRequest     &request,
+                        const MqlTradeResult      &result)
+{
+   // -----------------------------------------------------------------------
+   // Feature 3: Master deteksi order baru
+   // -----------------------------------------------------------------------
+   if(InpRole == ROLE_MASTER && trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      if(trans.deal_type == DEAL_TYPE_BUY || trans.deal_type == DEAL_TYPE_SELL)
+      {
+         ulong deal_ticket = trans.deal;
+         if(HistoryDealSelect(deal_ticket))
+         {
+            ENUM_DEAL_ENTRY deal_entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
+            if(deal_entry == DEAL_ENTRY_IN)
+            {
+               string symbol    = trans.symbol;
+               double lot       = trans.volume;
+               double price     = trans.price;
+               string direction = (trans.deal_type == DEAL_TYPE_BUY) ? "BUY" : "SELL";
+               ulong  ticket    = trans.position;
+
+               string config_direction = (InpMasterPosition == POS_BUY) ? "BUY" : "SELL";
+               if(direction != config_direction)
+               {
+                  PrintFormat("[SyncEA] Order %s diabaikan — tidak sesuai konfigurasi Master (%s).",
+                              direction, config_direction);
+               }
+               else
+               {
+                  PrintFormat("[SyncEA] Order baru: %s %s %.2f lot @ %.5f | ticket: %I64u",
+                              direction, symbol, lot, price, ticket);
+                  DoMasterReportOrder(symbol, direction, lot, price, (int)ticket);
+               }
+            }
+         }
+      }
+   }
+
+   // -----------------------------------------------------------------------
+   // Feature 6: Deteksi order close / SO (berlaku untuk Master & Slave)
+   // -----------------------------------------------------------------------
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+   {
+      ulong deal_ticket = trans.deal;
+      if(HistoryDealSelect(deal_ticket))
+      {
+         ENUM_DEAL_ENTRY deal_entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
+         ENUM_DEAL_REASON deal_reason = (ENUM_DEAL_REASON)HistoryDealGetInteger(deal_ticket, DEAL_REASON);
+
+         // Hanya proses saat posisi ditutup (DEAL_ENTRY_OUT)
+         if(deal_entry == DEAL_ENTRY_OUT)
+         {
+            string symbol      = trans.symbol;
+            double close_price = trans.price;
+            ulong  position    = trans.position;
+            string my_id       = (InpRole == ROLE_MASTER) ? InpMasterID : InpSlaveID;
+            string pair_id     = (InpRole == ROLE_MASTER) ? InpSlaveID  : InpMasterID;
+
+            // Cek reason: jika SL, jangan kirim event (cegah ping-pong)
+            if(deal_reason == DEAL_REASON_SL)
+            {
+               PrintFormat("[SyncEA] Order #%I64u ditutup oleh SL @ %.5f — tidak kirim event (cegah ping-pong).",
+                           position, close_price);
+            }
+            else
+            {
+               // Tentukan reason: SO atau close biasa
+               string reason = (deal_reason == DEAL_REASON_SO) ? "so" : "close";
+               PrintFormat("[SyncEA] Order #%I64u ditutup (%s) @ %.5f | Kirim event ke lawan (%s)",
+                           position, reason, close_price, pair_id);
+               DoReportClosedOrder(my_id, pair_id, symbol, close_price, reason);
+            }
+         }
+      }
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Hitung total lot BUY atau SELL saja
+// ---------------------------------------------------------------------------
+
+double GetTotalLotByDirection(ENUM_ORDER_TYPE direction)
+{
+   double total = 0.0;
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) > 0)
+      {
+         if((ENUM_ORDER_TYPE)PositionGetInteger(POSITION_TYPE) == direction)
+            total += PositionGetDouble(POSITION_VOLUME);
+      }
+   }
+   return NormalizeDouble(total, 2);
+}
+
+// Kembalikan total lot sesuai posisi masing-masing role
+double GetTotalLot()
+{
+   if(InpRole == ROLE_MASTER)
+   {
+      // Master: hitung hanya lot sesuai posisi yang dipilih di konfigurasi
+      ENUM_ORDER_TYPE dir = (InpMasterPosition == POS_BUY) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+      return GetTotalLotByDirection(dir);
+   }
+   else
+   {
+      // Slave: hitung hanya lot sesuai posisi yang diterima dari server
+      // Jika belum dapat info dari server, kirim 0 dulu
+      if(g_slave_position == "") return 0.0;
+      ENUM_ORDER_TYPE dir = (g_slave_position == "SELL") ? ORDER_TYPE_SELL : ORDER_TYPE_BUY;
+      return GetTotalLotByDirection(dir);
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Web Request wrapper — kembalikan response body sebagai string
+// Kembalikan HTTP code, atau -1 jika gagal
+// ---------------------------------------------------------------------------
+
+int DoPost(const string url, const string json_body, string &response_out)
+{
+   string  headers      = "Content-Type: application/json\r\n";
+   string  result_hdrs;
+   uchar   post_data[], result_data[];
+
+   StringToCharArray(json_body, post_data, 0, StringLen(json_body));
+   ResetLastError();
+
+   int code = WebRequest("POST", url, headers, InpTimerSec * 1000,
+                         post_data, result_data, result_hdrs);
+   if(code > 0)
+      response_out = CharArrayToString(result_data);
+   return code;
+}
+
+int DoGet(const string url, string &response_out)
+{
+   string  headers = "";
+   string  result_hdrs;
+   uchar   post_data[], result_data[];
+
+   ResetLastError();
+   int code = WebRequest("GET", url, headers, InpTimerSec * 1000,
+                         post_data, result_data, result_hdrs);
+   if(code > 0)
+      response_out = CharArrayToString(result_data);
+   return code;
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Parse nilai string dari JSON sederhana
+// Ambil value dari key bertipe string: "key":"value"
+// ---------------------------------------------------------------------------
+
+string JsonGetString(const string json, const string key)
+{
+   string search = "\"" + key + "\":\"";
+   int start = StringFind(json, search);
+   if(start < 0) return "";
+   start += StringLen(search);
+   int end = StringFind(json, "\"", start);
+   if(end < 0) return "";
+   return StringSubstr(json, start, end - start);
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Parse nilai number dari JSON sederhana
+// Ambil value dari key bertipe number: "key":123.45
+// ---------------------------------------------------------------------------
+
+double JsonGetNumber(const string json, const string key)
+{
+   string search = "\"" + key + "\":";
+   int start = StringFind(json, search);
+   if(start < 0) return 0.0;
+   start += StringLen(search);
+   // cari akhir angka (koma, }, spasi, \n)
+   int end = start;
+   while(end < StringLen(json))
+   {
+      ushort c = StringGetCharacter(json, end);
+      if(c == ',' || c == '}' || c == ' ' || c == '\n' || c == '\r') break;
+      end++;
+   }
+   return StringToDouble(StringSubstr(json, start, end - start));
+}
+
+// ---------------------------------------------------------------------------
+// Helper: Cek apakah JSON mengandung boolean true untuk key tertentu
+// "key":true
+// ---------------------------------------------------------------------------
+
+bool JsonGetBool(const string json, const string key)
+{
+   string search = "\"" + key + "\":true";
+   return StringFind(json, search) >= 0;
+}
+
+// ---------------------------------------------------------------------------
+// Feature 1 & 2: Master Ping
+// ---------------------------------------------------------------------------
+
+void DoPingMaster()
+{
+   string pos_str   = (InpMasterPosition == POS_BUY) ? "BUY" : "SELL";
+   string slave_pos = (InpMasterPosition == POS_BUY) ? "SELL" : "BUY";
+   double total_lot = GetTotalLot();
+
+   string payload = StringFormat(
+      "{\"master_id\":\"%s\",\"slave_id\":\"%s\",\"master_position\":\"%s\",\"total_lot\":%.2f}",
+      InpMasterID, InpSlaveID, pos_str, total_lot
+   );
+
+   string response;
+   int code = DoPost(InpBaseUrl + "/ping-master", payload, response);
+
+   if(code == 200)
+   {
+      double slave_lot     = 0.0;
+      string slave_status  = "OFFLINE";
+
+      int slave_start = StringFind(response, "\"slave\":{");
+      if(slave_start >= 0)
+      {
+         int sub_start = slave_start + 9;
+         int sub_end   = StringFind(response, "}", sub_start);
+         if(sub_end > sub_start)
+         {
+            string slave_obj = StringSubstr(response, sub_start, sub_end - sub_start);
+            slave_lot        = JsonGetNumber(slave_obj, "total_lot");
+            slave_status     = JsonGetBool(slave_obj, "online") ? "ONLINE" : "OFFLINE";
+         }
+      }
+
+      double lot_diff = NormalizeDouble(total_lot - slave_lot, 2);
+
+      Comment(StringFormat(
+         "=== MASTER (%s) ===\n"
+         "ID        : %s\n"
+         "LOT %-4s  : %.2f\n"
+         "─────────────────────\n"
+         "=== SLAVE (%s) ===\n"
+         "ID        : %s\n"
+         "Status    : %s\n"
+         "LOT %-4s  : %.2f\n"
+         "─────────────────────\n"
+         "Selisih   : %.2f",
+         pos_str,
+         InpMasterID, pos_str, total_lot,
+         slave_pos,
+         InpSlaveID, slave_status, slave_pos, slave_lot,
+         lot_diff
+      ));
+   }
+   else
+   {
+      Comment(StringFormat(
+         "=== MASTER ===\n"
+         "ID : %s\n"
+         "ERROR! HTTP: %d | MQL: %d\n"
+         "Periksa URL Allowlist & Server.",
+         InpMasterID, code, GetLastError()
+      ));
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 1 & 2: Slave Ping
+// ---------------------------------------------------------------------------
+
+void DoPingSlave()
+{
+   // Kirim lot berdasarkan posisi yang sudah diketahui (atau 0 jika belum dapat dari server)
+   double total_lot = GetTotalLot();
+
+   string payload = StringFormat(
+      "{\"master_id\":\"%s\",\"slave_id\":\"%s\",\"total_lot\":%.2f}",
+      InpMasterID, InpSlaveID, total_lot
+   );
+
+   string response;
+   int code = DoPost(InpBaseUrl + "/ping-slave", payload, response);
+
+   if(code == 200)
+   {
+      bool   connected    = JsonGetBool(response, "connected");
+      string slave_pos    = JsonGetString(response, "slave_position");
+
+      // Simpan posisi slave ke global agar GetTotalLot() bisa filter dengan benar
+      if(slave_pos != "" && slave_pos != g_slave_position)
+      {
+         g_slave_position = slave_pos;
+         PrintFormat("[SyncEA] Posisi Slave diset ke: %s", g_slave_position);
+      }
+      double master_lot   = 0.0;
+      string master_pos   = "";
+      string master_status = "OFFLINE";
+
+      int master_start = StringFind(response, "\"master\":{");
+      if(master_start >= 0)
+      {
+         int sub_start = master_start + 10;
+         int sub_end   = StringFind(response, "}", sub_start);
+         if(sub_end > sub_start)
+         {
+            string master_obj = StringSubstr(response, sub_start, sub_end - sub_start);
+            master_lot        = JsonGetNumber(master_obj, "total_lot");
+            master_pos        = JsonGetString(master_obj, "position");
+            master_status     = JsonGetBool(master_obj, "online") ? "ONLINE" : "OFFLINE";
+            
+            // Simpan ke global untuk safety check di DoSlaveExecuteOrder
+            g_master_total_lot = master_lot;
+         }
+      }
+
+      double lot_diff = NormalizeDouble(total_lot - master_lot, 2);
+
+      Comment(StringFormat(
+         "=== SLAVE (%s) ===\n"
+         "ID        : %s\n"
+         "LOT %-4s  : %.2f\n"
+         "─────────────────────\n"
+         "=== MASTER (%s) ===\n"
+         "ID        : %s\n"
+         "Status    : %s\n"
+         "LOT %-4s  : %.2f\n"
+         "─────────────────────\n"
+         "Koneksi   : %s\n"
+         "Selisih   : %.2f",
+         slave_pos,
+         InpSlaveID, slave_pos, total_lot,
+         master_pos,
+         InpMasterID, master_status, master_pos, master_lot,
+         connected ? "TERHUBUNG ✓" : "TERPUTUS ✗",
+         lot_diff
+      ));
+   }
+   else
+   {
+      Comment(StringFormat(
+         "=== SLAVE ===\n"
+         "ID : %s\n"
+         "ERROR! HTTP: %d | MQL: %d\n"
+         "Periksa URL Allowlist & Server.",
+         InpSlaveID, code, GetLastError()
+      ));
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 3: Master melaporkan order baru ke server
+// ---------------------------------------------------------------------------
+
+void DoMasterReportOrder(const string symbol, const string direction,
+                         const double lot, const double price, const int ticket)
+{
+   string payload = StringFormat(
+      "{\"master_id\":\"%s\",\"slave_id\":\"%s\","
+      "\"master_ticket\":%d,\"symbol\":\"%s\","
+      "\"direction\":\"%s\",\"lot\":%.2f,\"entry_price\":%.5f}",
+      InpMasterID, InpSlaveID, ticket, symbol, direction, lot, price
+   );
+
+   string response;
+   int code = DoPost(InpBaseUrl + "/order-open", payload, response);
+
+   if(code == 200)
+      PrintFormat("[SyncEA] Order dilaporkan ke server. Slave akan %s %s %.2f lot.",
+                  JsonGetString(response, "slave_direction"), symbol, lot);
+   else
+      PrintFormat("[SyncEA] Gagal lapor order ke server. HTTP: %d | MQL: %d", code, GetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// Feature 3: Slave polling pending orders dan eksekusi
+// ---------------------------------------------------------------------------
+
+void DoSlaveCheckPending()
+{
+   string response;
+   string url = InpBaseUrl + "/pending-orders/" + InpSlaveID;
+   int code   = DoGet(url, response);
+
+   if(code != 200)
+   {
+      PrintFormat("[SyncEA] Gagal ambil pending orders. HTTP: %d", code);
+      return;
+   }
+
+   double pending_count = JsonGetNumber(response, "pending_count");
+   if(pending_count <= 0) return;
+
+   int search_pos = StringFind(response, "\"orders\":[");
+   if(search_pos < 0) return;
+   search_pos += 10;
+
+   while(true)
+   {
+      int obj_start = StringFind(response, "{", search_pos);
+      if(obj_start < 0) break;
+
+      int obj_end = StringFind(response, "}", obj_start);
+      if(obj_end < 0) break;
+
+      string order_obj = StringSubstr(response, obj_start, obj_end - obj_start + 1);
+
+      int    pending_id      = (int)JsonGetNumber(order_obj, "id");
+      string symbol          = JsonGetString(order_obj, "symbol");
+      string slave_direction = JsonGetString(order_obj, "slave_direction");
+      double lot             = JsonGetNumber(order_obj, "lot");
+      double entry_price     = JsonGetNumber(order_obj, "entry_price");
+
+      if(pending_id > 0 && symbol != "" && slave_direction != "" && lot > 0)
+      {
+         // --- Feature 5: cek delay pips sebelum eksekusi ---
+         bool ready = true;
+         if(InpDelayPips > 0 && entry_price > 0)
+         {
+            double point       = SymbolInfoDouble(symbol, SYMBOL_POINT);
+            int    digits      = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+            // Konversi pips ke point: pair 5-digit (1 pip = 10 points), pair 3-digit (1 pip = 10 points juga)
+            double pip_size    = (digits == 5 || digits == 3) ? point * 10 : point;
+            double threshold   = InpDelayPips * pip_size;
+
+            double current_bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+            double price_diff  = MathAbs(current_bid - entry_price);
+
+            ready = (price_diff >= threshold);
+
+            if(!ready)
+               PrintFormat("[SyncEA] Pending #%d menunggu delay: %.1f/%.1f pips (entry: %.5f, now: %.5f)",
+                           pending_id,
+                           price_diff / pip_size,
+                           (double)InpDelayPips,
+                           entry_price, current_bid);
+         }
+
+         if(ready)
+            DoSlaveExecuteOrder(pending_id, symbol, slave_direction, lot);
+      }
+
+      search_pos = obj_end + 1;
+      if(search_pos < StringLen(response) &&
+         StringGetCharacter(response, search_pos) == ']') break;
+   }
+}
+
+// Eksekusi satu order reverse dan konfirmasi ke server
+void DoSlaveExecuteOrder(const int pending_id, const string symbol,
+                         const string direction, const double lot)
+{
+   // --- Validasi: cek total lot Slave sekarang, jangan melebihi Master ---
+   // Ambil info Master dari ping terakhir (sudah tersimpan di dashboard)
+   // Kita butuh data Master lot dari server atau ping cache
+   // Untuk sekarang, hitung total lot Slave yang sudah open dulu
+   
+   ENUM_ORDER_TYPE order_type = (direction == "BUY") ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   
+   // Hitung total lot Slave yang sudah ada untuk symbol ini
+   double current_slave_lot = 0.0;
+   ENUM_POSITION_TYPE pos_type = (order_type == ORDER_TYPE_BUY) ? POSITION_TYPE_BUY : POSITION_TYPE_SELL;
+   
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      if(PositionGetTicket(i) > 0)
+      {
+         if(PositionGetString(POSITION_SYMBOL) == symbol &&
+            (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE) == pos_type)
+         {
+            current_slave_lot += PositionGetDouble(POSITION_VOLUME);
+         }
+      }
+   }
+   
+   // Hitung berapa lot yang akan dibuka (dengan split atau tidak)
+   double exec_lot    = lot;
+   int    order_count = 1;
+   
+   if(InpSplitEnable && InpSplitLot > 0)
+   {
+      if(InpSplitLot > lot)
+      {
+         PrintFormat("[SyncEA] Split lot (%.2f) lebih besar dari lot master (%.2f). Eksekusi 1 order normal.",
+                     InpSplitLot, lot);
+      }
+      else
+      {
+         exec_lot    = InpSplitLot;
+         order_count = (int)MathFloor(lot / InpSplitLot);
+         double remainder = NormalizeDouble(lot - (order_count * InpSplitLot), 2);
+         PrintFormat("[SyncEA] Split aktif: %d order @ %.2f lot (sisa %.2f diabaikan).",
+                     order_count, exec_lot, remainder);
+      }
+   }
+   
+   double total_to_open = exec_lot * order_count;
+   double projected_total = current_slave_lot + total_to_open;
+   
+   // SAFETY CHECK: jangan buka jika akan melebihi total lot Master
+   // Toleransi kecil untuk pembulatan (0.01 lot)
+   if(projected_total > g_master_total_lot + 0.01)
+   {
+      PrintFormat("[SyncEA] SAFETY: Skip pending #%d. Slave lot sekarang %.2f, akan jadi %.2f, melebihi Master total %.2f",
+                  pending_id, current_slave_lot, projected_total, g_master_total_lot);
+      
+      // Konfirmasi ke server agar pending dihapus (sudah tidak valid)
+      string payload = StringFormat(
+         "{\"pending_id\":%d,\"slave_id\":\"%s\",\"slave_ticket\":0}",
+         pending_id, InpSlaveID
+      );
+      string response;
+      DoPost(InpBaseUrl + "/order-confirm", payload, response);
+      return;
+   }
+
+   trade.SetExpertMagicNumber(12345);
+   int success_count = 0;
+
+   for(int i = 0; i < order_count; i++)
+   {
+      double price = (order_type == ORDER_TYPE_BUY)
+                     ? SymbolInfoDouble(symbol, SYMBOL_ASK)
+                     : SymbolInfoDouble(symbol, SYMBOL_BID);
+
+      bool ok = trade.PositionOpen(symbol, order_type, exec_lot, price, 0, 0,
+                                   StringFormat("SyncEA Reverse #%d [%d/%d]",
+                                                pending_id, i + 1, order_count));
+      if(ok)
+      {
+         success_count++;
+         PrintFormat("[SyncEA] Order %d/%d: %s %s %.2f lot @ %.5f | ticket: %I64u",
+                     i + 1, order_count, direction, symbol, exec_lot, price,
+                     trade.ResultOrder());
+      }
+      else
+      {
+         PrintFormat("[SyncEA] Gagal order %d/%d. Error: %d | %s",
+                     i + 1, order_count,
+                     trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      }
+   }
+
+   // Konfirmasi ke server jika minimal 1 order berhasil
+   if(success_count > 0)
+   {
+      string payload = StringFormat(
+         "{\"pending_id\":%d,\"slave_id\":\"%s\",\"slave_ticket\":%I64u}",
+         pending_id, InpSlaveID, trade.ResultOrder()
+      );
+      string response;
+      int code = DoPost(InpBaseUrl + "/order-confirm", payload, response);
+      if(code == 200)
+         PrintFormat("[SyncEA] Konfirmasi sukses. %d/%d order berhasil dibuka.",
+                     success_count, order_count);
+      else
+         PrintFormat("[SyncEA] Gagal konfirmasi ke server. HTTP: %d", code);
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Feature 6: Kirim event close/SO ke server
+// ---------------------------------------------------------------------------
+
+void DoReportClosedOrder(const string my_id, const string pair_id,
+                         const string symbol, const double close_price,
+                         const string reason)
+{
+   string payload = StringFormat(
+      "{\"account_id\":\"%s\",\"pair_id\":\"%s\","
+      "\"symbol\":\"%s\",\"close_price\":%.5f,\"reason\":\"%s\"}",
+      my_id, pair_id, symbol, close_price, reason
+   );
+
+   string response;
+   int code = DoPost(InpBaseUrl + "/order-closed", payload, response);
+
+   if(code == 200)
+      PrintFormat("[SyncEA] Event close/SO berhasil dikirim ke server.");
+   else
+      PrintFormat("[SyncEA] Gagal kirim event close/SO. HTTP: %d | MQL: %d", code, GetLastError());
+}
+
+// ---------------------------------------------------------------------------
+// Feature 6: Polling event close/SO dari lawan, set SL & aktifkan trailing
+// ---------------------------------------------------------------------------
+
+void DoCheckCloseEvents()
+{
+   string my_id   = (InpRole == ROLE_MASTER) ? InpMasterID : InpSlaveID;
+   string response;
+   string url     = InpBaseUrl + "/close-events/" + my_id;
+   int code       = DoGet(url, response);
+
+   if(code != 200) return;
+
+   double event_count = JsonGetNumber(response, "event_count");
+   if(event_count <= 0) return;
+
+   // Deduplikasi: catat symbol yang sudah diproses dalam batch ini
+   string processed_symbols[];
+   int    processed_count = 0;
+
+   int search_pos = StringFind(response, "\"events\":[");
+   if(search_pos < 0) return;
+   search_pos += 10;
+
+   while(true)
+   {
+      int obj_start = StringFind(response, "{", search_pos);
+      if(obj_start < 0) break;
+      int obj_end = StringFind(response, "}", obj_start);
+      if(obj_end < 0) break;
+
+      string ev_obj    = StringSubstr(response, obj_start, obj_end - obj_start + 1);
+      string symbol    = JsonGetString(ev_obj, "symbol");
+      double cl_price  = JsonGetNumber(ev_obj, "close_price");
+      string reason    = JsonGetString(ev_obj, "reason");
+
+      if(symbol != "" && cl_price > 0)
+      {
+         // Cek apakah symbol ini sudah diproses di batch ini
+         bool already_processed = false;
+         for(int k = 0; k < processed_count; k++)
+         {
+            if(processed_symbols[k] == symbol)
+            {
+               already_processed = true;
+               break;
+            }
+         }
+
+         if(!already_processed)
+         {
+            PrintFormat("[SyncEA] Event dari lawan: %s close @ %.5f (%s) — set SL & aktifkan trailing",
+                        symbol, cl_price, reason);
+            DoSetSLAndActivateTrailing(symbol, cl_price);
+
+            // Tandai symbol sebagai sudah diproses
+            ArrayResize(processed_symbols, processed_count + 1);
+            processed_symbols[processed_count] = symbol;
+            processed_count++;
+         }
+         else
+         {
+            PrintFormat("[SyncEA] Event duplikat untuk %s diabaikan (sudah diproses batch ini).", symbol);
+         }
+      }
+
+      search_pos = obj_end + 1;
+      if(search_pos < StringLen(response) &&
+         StringGetCharacter(response, search_pos) == ']') break;
+   }
+}
+
+// Hitung SL yang valid berdasarkan minimum stop level broker
+double CalcValidSL(const string symbol, const double sl_candidate,
+                   const ENUM_POSITION_TYPE pos_type)
+{
+   double point      = SymbolInfoDouble(symbol, SYMBOL_POINT);
+   int    digits     = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+   long   stop_level = SymbolInfoInteger(symbol, SYMBOL_TRADE_STOPS_LEVEL);
+   long   spread     = SymbolInfoInteger(symbol, SYMBOL_SPREAD);
+
+   // Jarak minimum = max(stop_level, spread) + 5 points buffer
+   long   min_dist_points = MathMax(stop_level, spread) + 5;
+   double min_distance    = min_dist_points * point;
+
+   double bid = SymbolInfoDouble(symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(symbol, SYMBOL_ASK);
+   double valid_sl;
+
+   if(pos_type == POSITION_TYPE_BUY)
+   {
+      // SL untuk BUY harus di bawah bid
+      double max_sl = NormalizeDouble(bid - min_distance, digits);
+      // Pakai sl_candidate jika masih valid, otherwise pakai batas maksimum
+      valid_sl = (sl_candidate <= max_sl) ? sl_candidate : max_sl;
+   }
+   else // SELL
+   {
+      // SL untuk SELL harus di atas ask
+      double min_sl = NormalizeDouble(ask + min_distance, digits);
+      // Pakai sl_candidate jika masih valid, otherwise pakai batas minimum
+      valid_sl = (sl_candidate >= min_sl) ? sl_candidate : min_sl;
+   }
+
+   PrintFormat("[SyncEA] CalcValidSL: candidate=%.5f | min_dist=%.5f | valid=%.5f | stop_level=%d | spread=%d",
+               sl_candidate, min_distance, valid_sl, stop_level, spread);
+
+   return valid_sl;
+}
+
+// Set SL semua posisi pada symbol ke harga close lawan, lalu aktifkan trailing
+void DoSetSLAndActivateTrailing(const string symbol, const double sl_price)
+{
+   int total = PositionsTotal();
+   for(int i = 0; i < total; i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetString(POSITION_SYMBOL) != symbol) continue;
+
+      double             current_sl = PositionGetDouble(POSITION_SL);
+      double             current_tp = PositionGetDouble(POSITION_TP);
+      ENUM_POSITION_TYPE pos_type   = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+
+      // Hitung SL valid berdasarkan stop level broker
+      double valid_sl = CalcValidSL(symbol, sl_price, pos_type);
+      double point    = SymbolInfoDouble(symbol, SYMBOL_POINT);
+
+      // Set SL jika berbeda dari SL saat ini
+      if(MathAbs(current_sl - valid_sl) > point)
+      {
+         if(trade.PositionModify(ticket, valid_sl, current_tp))
+            PrintFormat("[SyncEA] SL posisi #%I64u di-set ke %.5f (SO lawan: %.5f)",
+                        ticket, valid_sl, sl_price);
+         else
+            PrintFormat("[SyncEA] Gagal set SL posisi #%I64u. Error: %d | valid_sl=%.5f",
+                        ticket, GetLastError(), valid_sl);
+      }
+      else
+      {
+         PrintFormat("[SyncEA] SL posisi #%I64u tidak perlu diubah (sudah %.5f).", ticket, current_sl);
+      }
+
+      // Masukkan ke trailing array terlepas dari apakah SL berhasil diubah atau tidak
+      // Trailing tetap harus aktif untuk posisi ini
+      bool already_in_array = false;
+      int  arr_size         = ArraySize(g_trailing_tickets);
+      for(int j = 0; j < arr_size; j++)
+      {
+         if(g_trailing_tickets[j] == ticket)
+         {
+            already_in_array = true;
+            break;
+         }
+      }
+
+      if(!already_in_array)
+      {
+         int idx = arr_size;
+         ArrayResize(g_trailing_tickets,    idx + 1);
+         ArrayResize(g_trailing_best_price, idx + 1);
+         g_trailing_tickets[idx]    = ticket;
+         // Best price awal = harga saat ini
+         g_trailing_best_price[idx] = (pos_type == POSITION_TYPE_BUY)
+                                      ? SymbolInfoDouble(symbol, SYMBOL_BID)
+                                      : SymbolInfoDouble(symbol, SYMBOL_ASK);
+         g_trailing_activated       = TimeCurrent();
+         PrintFormat("[SyncEA] Ticket #%I64u masuk trailing array (idx %d). Best price: %.5f",
+                     ticket, idx, g_trailing_best_price[idx]);
+      }
+   }
+
+   g_trailing_active = true;
+   PrintFormat("[SyncEA] Trailing aktif. Total posisi: %d", ArraySize(g_trailing_tickets));
+}
+
+// ---------------------------------------------------------------------------
+// Feature 6: Trailing Stop — dipanggil setiap timer setelah aktif
+// ---------------------------------------------------------------------------
+
+void DoTrailingStop()
+{
+   int arr_size = ArraySize(g_trailing_tickets);
+   if(arr_size == 0) return;
+
+   // Cooldown: jangan matikan trailing dalam 10 detik pertama setelah diaktifkan
+   // Ini menghindari race condition antara DoSetSLAndActivateTrailing dan DoTrailingStop
+   bool in_cooldown = (TimeCurrent() - g_trailing_activated) < 10;
+
+   bool any_active = false;
+
+   for(int i = 0; i < arr_size; i++)
+   {
+      ulong ticket = g_trailing_tickets[i];
+      if(ticket == 0) continue;
+
+      // Cek apakah posisi masih open
+      if(!PositionSelectByTicket(ticket)) continue;
+
+      string symbol    = PositionGetString(POSITION_SYMBOL);
+      double point     = SymbolInfoDouble(symbol, SYMBOL_POINT);
+      int    digits    = (int)SymbolInfoInteger(symbol, SYMBOL_DIGITS);
+      double pip_size  = (digits == 5 || digits == 3) ? point * 10 : point;
+      double trail_dist = InpTrailingPips * pip_size;
+
+      ENUM_POSITION_TYPE pos_type = (ENUM_POSITION_TYPE)PositionGetInteger(POSITION_TYPE);
+      double current_sl = PositionGetDouble(POSITION_SL);
+      double current_tp = PositionGetDouble(POSITION_TP);
+      double bid        = SymbolInfoDouble(symbol, SYMBOL_BID);
+      double ask        = SymbolInfoDouble(symbol, SYMBOL_ASK);
+
+      double new_sl = current_sl;
+
+      if(pos_type == POSITION_TYPE_BUY)
+      {
+         // Trailing untuk BUY: SL mengikuti harga naik
+         if(bid > g_trailing_best_price[i])
+            g_trailing_best_price[i] = bid;
+
+         new_sl = NormalizeDouble(g_trailing_best_price[i] - trail_dist, digits);
+         // Hanya modify jika SL baru lebih baik (lebih tinggi)
+         if(new_sl <= current_sl) continue;
+      }
+      else if(pos_type == POSITION_TYPE_SELL)
+      {
+         // Trailing untuk SELL: SL mengikuti harga turun
+         if(ask < g_trailing_best_price[i])
+            g_trailing_best_price[i] = ask;
+
+         new_sl = NormalizeDouble(g_trailing_best_price[i] + trail_dist, digits);
+         // Hanya modify jika SL baru lebih baik (lebih rendah)
+         if(new_sl >= current_sl) continue;
+      }
+
+      if(trade.PositionModify(ticket, new_sl, current_tp))
+         PrintFormat("[SyncEA] Trailing SL #%I64u digeser ke %.5f", ticket, new_sl);
+
+      any_active = true;
+   }
+
+   // Jika tidak ada posisi aktif lagi, matikan trailing
+   // Tapi hanya jika sudah melewati cooldown period
+   if(!any_active && !in_cooldown)
+   {
+      ArrayFree(g_trailing_tickets);
+      ArrayFree(g_trailing_best_price);
+      g_trailing_active    = false;
+      g_trailing_activated = 0;
+      PrintFormat("[SyncEA] Semua posisi trailing sudah close. Trailing dimatikan.");
+   }
+   else if(!any_active && in_cooldown)
+   {
+      PrintFormat("[SyncEA] Trailing cooldown aktif — menunggu posisi terbaca (%ds tersisa).",
+                  10 - (int)(TimeCurrent() - g_trailing_activated));
+   }
+}
