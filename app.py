@@ -73,9 +73,19 @@ async def init_db():
                 started_at      TEXT NOT NULL,
                 finished_at     TEXT,
                 finish_reason   TEXT,          -- 'so' atau 'equity'
-                cooldown_days   INTEGER DEFAULT 7
+                cooldown_days   INTEGER DEFAULT 7,
+                master_equity_start REAL DEFAULT 0.0,
+                slave_equity_start  REAL DEFAULT 0.0
             )
         """)
+        for col, definition in [
+            ("master_equity_start", "REAL DEFAULT 0.0"),
+            ("slave_equity_start",  "REAL DEFAULT 0.0"),
+        ]:
+            try:
+                await db.execute(f"ALTER TABLE pair_sessions ADD COLUMN {col} {definition}")
+            except Exception:
+                pass
         await db.commit()
 @app.on_event("startup")
 async def startup():
