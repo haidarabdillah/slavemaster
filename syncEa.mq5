@@ -93,6 +93,7 @@ bool   g_closing_by_event  = false;
 bool   g_equity_target_hit = false;
 bool   g_pair_finished     = false;   // pair selesai — EA berhenti semua aktivitas
 string g_finish_reason     = "";      // "so" atau "equity"
+bool   g_waiting_lot_zero  = false;   // menunggu lot = 0 setelah menerima SO event dari lawan
 
 // Cache data panel — diisi saat ping, dibaca saat draw
 string g_my_role_str       = "";
@@ -416,6 +417,25 @@ void OnTimer()
    // Pair sudah selesai — tidak ada aktivitas apapun
    if(g_pair_finished) return;
 
+   // Mode menunggu lot = 0 setelah menerima SO event dari lawan:
+   // hanya ping monitoring, tanpa logika order normal
+   if(g_waiting_lot_zero)
+   {
+      if(InpRole == ROLE_MASTER) DoPingMaster();
+      else                        DoPingSlave();
+
+      if(GetTotalLot() == 0.0)
+      {
+         PrintFormat("[SyncEA] Lot sudah 0.0 — kirim pair-finished (so).");
+         DoReportPairFinished("so");
+         g_pair_finished    = true;
+         g_finish_reason    = "so";
+         g_waiting_lot_zero = false;
+         DrawPanelFinished("so");
+      }
+      return;
+   }
+
    if(InpRole == ROLE_MASTER)
    {
       DoPingMaster();
@@ -524,7 +544,7 @@ double GetTotalLot()
 // Helper: Close all
 // ---------------------------------------------------------------------------
 
-void CloseAllPositionsAndOrders(const string reason)
+void CloseAllPositionsAndOrders(const string reason, const bool report_finish = true)
 {
    PrintFormat("[SyncEA] CloseAll: %s", reason);
    int total = PositionsTotal(), closed = 0;
@@ -549,15 +569,23 @@ void CloseAllPositionsAndOrders(const string reason)
    }
    if(total_orders > 0) PrintFormat("[SyncEA] Hapus pending: %d/%d.", deleted, total_orders);
 
+   // Ping final: server menerima lot & equity terbaru (lot=0 setelah close)
+   // sebelum session ditutup
+   if(InpRole == ROLE_MASTER) DoPingMaster();
+   else                        DoPingSlave();
+
    // Tentukan finish_reason
    string finish_reason = (StringFind(reason, "equity") >= 0) ? "equity" : "so";
 
-   // Kirim sinyal pair selesai ke server (sekali, ringan)
-   DoReportPairFinished(finish_reason);
+   if(report_finish)
+   {
+      // Kirim sinyal pair selesai ke server (sekali, ringan)
+      DoReportPairFinished(finish_reason);
 
-   // Set flag — EA berhenti semua aktivitas
-   g_pair_finished  = true;
-   g_finish_reason  = finish_reason;
+      // Set flag — EA berhenti semua aktivitas
+      g_pair_finished  = true;
+      g_finish_reason  = finish_reason;
+   }
 
    // Update panel
    DrawPanelFinished(finish_reason);
@@ -975,6 +1003,10 @@ void DoCheckCloseEvents()
 
    PrintFormat("[SyncEA] ⚠ Event SO dari lawan. Auto-close semua posisi...");
    g_closing_by_event = true;
-   CloseAllPositionsAndOrders("Partner Stop Out");
+   CloseAllPositionsAndOrders("Partner Stop Out", false);
    g_closing_by_event = false;
+
+   // Jangan langsung selesai — tetap ping sampai lot = 0
+   g_pair_finished    = false;
+   g_waiting_lot_zero = true;
 }

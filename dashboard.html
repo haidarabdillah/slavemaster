@@ -96,6 +96,7 @@
     #card-running .card-value { color: #00DC64; }
     #card-cooldown .card-value { color: #FFD200; }
     #card-finished .card-value { color: #DC3C3C; }
+    #card-equity .card-value  { color: #1E96FF; font-size: 26px; }
 
     /* Filter bar */
     .filter-bar {
@@ -361,6 +362,10 @@
       <div class="card-label">Finished</div>
       <div class="card-value">-</div>
     </div>
+    <div class="card" id="card-equity">
+      <div class="card-label">Total Equity Running</div>
+      <div class="card-value">-</div>
+    </div>
   </div>
 
   <div class="filter-bar">
@@ -385,13 +390,14 @@
           <th>Slave</th>
           <th>Started</th>
           <th>Duration</th>
+          <th>Total Equity</th>
           <th>Finish Reason</th>
           <th>Cooldown / Available</th>
           <th>Aksi</th>
         </tr>
       </thead>
       <tbody id="pairs-tbody">
-        <tr class="empty-row"><td colspan="8">Memuat data...</td></tr>
+        <tr class="empty-row"><td colspan="9">Memuat data...</td></tr>
       </tbody>
     </table>
   </div>
@@ -434,19 +440,49 @@
       return result;
     }
 
-    function formatDuration(startedAt, finishedAt) {
-      const start = new Date(startedAt);
-      const end   = finishedAt ? new Date(finishedAt) : new Date();
-      let diff = Math.floor((end - start) / 1000);
-      if (diff < 0) diff = 0;
-      const d = Math.floor(diff / 86400);
-      const h = Math.floor((diff % 86400) / 3600);
-      const m = Math.floor((diff % 3600) / 60);
+    let dataLoadedAt = Date.now();
+
+    function formatDuration(p) {
+      let secs = Number(p.duration_seconds) || 0;
+      if (p.status === 'running') {
+        secs += (Date.now() - dataLoadedAt) / 1000;
+      }
+      secs = Math.max(0, Math.floor(secs));
+      const d = Math.floor(secs / 86400);
+      const h = Math.floor((secs % 86400) / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      const s = secs % 60;
       const parts = [];
       if (d > 0) parts.push(d + 'd');
-      if (h > 0) parts.push(h + 'h');
-      parts.push(m + 'm');
+      parts.push(h + 'h', m + 'm');
+      if (p.status === 'running') parts.push(s + 's');
       return parts.join(' ');
+    }
+    function formatEquity(v) {
+      return (Number(v) || 0).toLocaleString('en-US', {
+        minimumFractionDigits: 2, maximumFractionDigits: 2
+      });
+    }
+    function drawdownSpan(start, dd) {
+      const s = Number(start) || 0;
+      const v = Number(dd) || 0;
+      if (s <= 0 || v === 0) return '-';
+      if (v > 0) return `<span style="color:#DC3C3C">&#9660; ${v.toFixed(2)}</span>`;
+      return `<span style="color:#00DC64">&#9650; ${Math.abs(v).toFixed(2)}</span>`;
+    }
+    function lastSeenSpan(pingStr) {
+      if (!pingStr) return '-';
+      const t = new Date(pingStr).getTime();
+      if (isNaN(t)) return '-';
+      const secs = Math.max(0, Math.floor((Date.now() - t) / 1000));
+      let color;
+      if (secs < 15)       color = '#00DC64';
+      else if (secs <= 60) color = '#FFD200';
+      else                 color = '#DC3C3C';
+      const label = secs < 60
+        ? `${secs} detik lalu`
+        : `${Math.floor(secs / 60)} menit lalu`;
+      return `<span style="color:${color}">${label}</span>`;
     }
     function formatTime(isoStr) {
       if (!isoStr) return '-';
@@ -474,6 +510,8 @@
           </div>
           <div class="acct-stats">
             Lot: ${(acct.total_lot || 0).toFixed(2)} &nbsp;|&nbsp; Equity: ${(acct.equity || 0).toFixed(2)}<br>
+            Drawdown: ${drawdownSpan(acct.equity_start, acct.drawdown)}<br>
+            Last seen: ${lastSeenSpan(acct.last_ping)}<br>
             ${onlineBadge(acct.online)}
           </div>
         </div>`;
@@ -494,7 +532,7 @@
       const tbody = document.getElementById('pairs-tbody');
       if (!pairs || pairs.length === 0) {
         const hasFilter = searchEl.value.trim() !== '' || statusEl.value !== 'all';
-        tbody.innerHTML = `<tr class="empty-row"><td colspan="8">${hasFilter ? 'Tidak ada pair yang cocok dengan filter.' : 'Belum ada pair session.'}</td></tr>`;
+        tbody.innerHTML = `<tr class="empty-row"><td colspan="9">${hasFilter ? 'Tidak ada pair yang cocok dengan filter.' : 'Belum ada pair session.'}</td></tr>`;
         return;
       }
       tbody.innerHTML = pairs.map(p => {
@@ -512,7 +550,8 @@
           <td data-label="Master" class="cell-account">${accountCell(p.master)}</td>
           <td data-label="Slave" class="cell-account">${accountCell(p.slave)}</td>
           <td data-label="Started" style="white-space:nowrap;font-size:12px;color:#AAAABC">${formatTime(p.started_at)}</td>
-          <td data-label="Duration" class="duration">${formatDuration(p.started_at, p.finished_at)}</td>
+          <td data-label="Duration" class="duration">${formatDuration(p)}</td>
+          <td data-label="Total Equity" style="white-space:nowrap;font-size:13px;color:#E0E0E8">${formatEquity(p.total_equity)}</td>
           <td data-label="Finish Reason" style="font-size:12px;color:#AAAABC">${finishReason}</td>
           <td data-label="Cooldown / Available" style="font-size:12px;color:#AAAABC">${cooldownInfo}</td>
           <td data-label="Aksi" class="cell-aksi">${resetBtn}</td>
@@ -530,7 +569,12 @@
         document.querySelector('#card-running .card-value').textContent  = data.running;
         document.querySelector('#card-cooldown .card-value').textContent = data.cooldown;
         document.querySelector('#card-finished .card-value').textContent = data.finished;
+        const runningEquity = (data.pairs || [])
+          .filter(p => p.status === 'running')
+          .reduce((sum, p) => sum + (Number(p.total_equity) || 0), 0);
+        document.querySelector('#card-equity .card-value').textContent = formatEquity(runningEquity);
         allPairs = data.pairs || [];
+        dataLoadedAt = Date.now();
         renderPairs(applyFilters());
         const now = new Date();
         const hh = String(now.getHours()).padStart(2, '0');
@@ -567,6 +611,8 @@
     document.getElementById('btn-refresh').addEventListener('click', loadData);
     loadData();
     setInterval(loadData, 5000);
+    // Tick 1x/detik: hitung ulang last seen & duration dari cache (tanpa refetch)
+    setInterval(() => renderPairs(applyFilters()), 1000);
   </script>
 </body>
 </html>

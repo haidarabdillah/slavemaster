@@ -232,10 +232,17 @@ async def ensure_session(db, master_id: str, slave_id: str):
     """Buat session baru jika belum ada session aktif."""
     session = await get_active_session(db, master_id, slave_id)
     if not session:
+        master = await get_account(db, master_id)
+        slave  = await get_account(db, slave_id)
+        master_equity_start = master["equity"] if master else 0.0
+        slave_equity_start  = slave["equity"]  if slave else 0.0
         await db.execute("""
-            INSERT INTO pair_sessions (master_id, slave_id, started_at)
-            VALUES (?, ?, ?)
-        """, (master_id, slave_id, now_utc()))
+            INSERT INTO pair_sessions
+                (master_id, slave_id, started_at,
+                 master_equity_start, slave_equity_start)
+            VALUES (?, ?, ?, ?, ?)
+        """, (master_id, slave_id, now_utc(),
+              master_equity_start, slave_equity_start))
         await db.commit()
 # ---------------------------------------------------------------------------
 # Ping Master
@@ -256,12 +263,12 @@ async def ping_master(payload: PingPayload, request: Request):
                 "message":      f"Pair dalam cooldown. Tersedia kembali: {available_at}",
                 "available_at": available_at,
             }
-        await ensure_session(db, payload.master_id, payload.slave_id)
         await upsert_account(db, payload.master_id, "master", payload.slave_id,
                              payload.total_lot, position,
                              payload.symbol, payload.lot_multiplier, payload.equity,
                              payload.account_name, payload.broker, payload.broker_server,
                              ip_address)
+        await ensure_session(db, payload.master_id, payload.slave_id)
         slave = await get_account(db, payload.slave_id)
     slave_info = None
     if slave:
@@ -360,6 +367,7 @@ async def dashboard_data():
             SELECT
                 ps.id, ps.master_id, ps.slave_id, ps.started_at, ps.finished_at,
                 ps.finish_reason, ps.cooldown_days,
+                ps.master_equity_start, ps.slave_equity_start,
                 m.account_name, m.broker, m.broker_server, m.ip_address,
                 m.symbol, m.total_lot, m.equity, m.last_ping,
                 s.account_name, s.broker, s.broker_server, s.ip_address,
@@ -375,9 +383,13 @@ async def dashboard_data():
     pairs = []
     for row in rows:
         (session_id, master_id, slave_id, started_at, finished_at,
-         finish_reason, cooldown_days,
+         finish_reason, cooldown_days, m_eq_start, s_eq_start,
          m_name, m_broker, m_broker_srv, m_ip, m_symbol, m_lot, m_equity, m_ping,
          s_name, s_broker, s_broker_srv, s_ip, s_symbol, s_lot, s_equity, s_ping) = row
+
+        started_dt = datetime.fromisoformat(started_at)
+        if started_dt.tzinfo is None:
+            started_dt = started_dt.replace(tzinfo=timezone.utc)
 
         # Determine status
         available_at = None
@@ -395,6 +407,21 @@ async def dashboard_data():
                 status = "finished_so"
             else:
                 status = "finished_equity"
+
+        # Duration in seconds
+        if status == "running":
+            duration_seconds = (now - started_dt).total_seconds()
+        else:
+            end_dt = fin_dt if finished_at is not None else now
+            duration_seconds = (end_dt - started_dt).total_seconds()
+
+        # Equity & drawdown
+        master_equity_start = m_eq_start or 0.0
+        slave_equity_start  = s_eq_start or 0.0
+        master_drawdown = round(master_equity_start - (m_equity if m_equity is not None else 0.0), 2)
+        slave_drawdown  = round(slave_equity_start - (s_equity if s_equity is not None else 0.0), 2)
+        total_equity = (m_equity + s_equity
+                        if (m_equity is not None and s_equity is not None) else 0.0)
 
         def make_account(acct_id, name, broker, broker_srv, ip, symbol, lot, equity, ping_str):
             if ping_str is None:
@@ -423,6 +450,15 @@ async def dashboard_data():
                 "last_ping":    ping_str,
             }
 
+        master_obj = make_account(master_id, m_name, m_broker, m_broker_srv, m_ip,
+                                  m_symbol, m_lot, m_equity, m_ping)
+        slave_obj  = make_account(slave_id,  s_name, s_broker, s_broker_srv, s_ip,
+                                  s_symbol, s_lot, s_equity, s_ping)
+        master_obj["equity_start"] = master_equity_start
+        slave_obj["equity_start"]  = slave_equity_start
+        master_obj["drawdown"]     = master_drawdown
+        slave_obj["drawdown"]      = slave_drawdown
+
         pairs.append({
             "session_id":   session_id,
             "master_id":    master_id,
@@ -433,10 +469,14 @@ async def dashboard_data():
             "finish_reason": finish_reason,
             "cooldown_days": cooldown_days,
             "available_at": available_at,
-            "master": make_account(master_id, m_name, m_broker, m_broker_srv, m_ip,
-                                   m_symbol, m_lot, m_equity, m_ping),
-            "slave":  make_account(slave_id,  s_name, s_broker, s_broker_srv, s_ip,
-                                   s_symbol, s_lot, s_equity, s_ping),
+            "master_equity_start": master_equity_start,
+            "slave_equity_start":  slave_equity_start,
+            "master_drawdown":     master_drawdown,
+            "slave_drawdown":      slave_drawdown,
+            "total_equity":        round(total_equity, 2),
+            "duration_seconds":    round(duration_seconds, 1),
+            "master": master_obj,
+            "slave":  slave_obj,
         })
 
     # Sort: running first, then cooldown, then finished
