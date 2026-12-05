@@ -374,6 +374,11 @@ int OnInit()
       }
    }
 
+   if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED))
+   {
+      Alert("[SyncEA] AUTO TRADING OFF! Aktifkan tombol AutoTrading (merah) lalu pasang ulang EA.");
+      return INIT_FAILED;
+   }
    trade.SetExpertMagicNumber(12345);
    trade.SetAsyncMode(true);
    trade.SetDeviationInPoints(500);
@@ -641,11 +646,16 @@ void DoPingMaster()
    double total_lot = GetTotalLot();
    double equity    = AccountInfoDouble(ACCOUNT_EQUITY);
 
+   string acct_name  = AccountInfoString(ACCOUNT_NAME);
+   string broker     = AccountInfoString(ACCOUNT_COMPANY);
+   string broker_srv = AccountInfoString(ACCOUNT_SERVER);
    string payload = StringFormat(
       "{\"master_id\":\"%s\",\"slave_id\":\"%s\","
       "\"master_position\":\"%s\",\"total_lot\":%.2f,"
-      "\"symbol\":\"%s\",\"lot_multiplier\":%.2f,\"equity\":%.2f}",
-      InpMasterID, InpSlaveID, pos_str, total_lot, InpMasterSymbol, InpLotMultiplier, equity);
+      "\"symbol\":\"%s\",\"lot_multiplier\":%.2f,\"equity\":%.2f"
+      ",\"account_name\":\"%s\",\"broker\":\"%s\",\"broker_server\":\"%s\"}",
+      InpMasterID, InpSlaveID, pos_str, total_lot, InpMasterSymbol, InpLotMultiplier, equity,
+      acct_name, broker, broker_srv);
 
    string response;
    int code = DoPost(InpBaseUrl + "/ping-master", payload, response);
@@ -703,10 +713,15 @@ void DoPingSlave()
    double total_lot = GetTotalLot();
    double equity    = AccountInfoDouble(ACCOUNT_EQUITY);
 
+   string acct_name  = AccountInfoString(ACCOUNT_NAME);
+   string broker     = AccountInfoString(ACCOUNT_COMPANY);
+   string broker_srv = AccountInfoString(ACCOUNT_SERVER);
    string payload = StringFormat(
       "{\"master_id\":\"%s\",\"slave_id\":\"%s\","
-      "\"total_lot\":%.2f,\"symbol\":\"%s\",\"equity\":%.2f}",
-      InpMasterID, InpSlaveID, total_lot, InpSlaveSymbol, equity);
+      "\"total_lot\":%.2f,\"symbol\":\"%s\",\"equity\":%.2f"
+      ",\"account_name\":\"%s\",\"broker\":\"%s\",\"broker_server\":\"%s\"}",
+      InpMasterID, InpSlaveID, total_lot, InpSlaveSymbol, equity,
+      acct_name, broker, broker_srv);
 
    string response;
    int code = DoPost(InpBaseUrl + "/ping-slave", payload, response);

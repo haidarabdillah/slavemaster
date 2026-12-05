@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SyncEA Dashboard</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Inter', sans-serif;
+      background: #0F0F14;
+      color: #E0E0E8;
+      min-height: 100vh;
+      padding: 24px;
+    }
+
+    /* Header */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 28px;
+    }
+    .header h1 {
+      font-size: 22px;
+      font-weight: 700;
+      color: #E0E0E8;
+      letter-spacing: -0.3px;
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    #last-updated {
+      font-size: 12px;
+      color: #888899;
+    }
+    #btn-refresh {
+      background: #1E2030;
+      color: #E0E0E8;
+      border: 1px solid #2A2A3A;
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+      font-family: inherit;
+      transition: background 0.15s;
+    }
+    #btn-refresh:hover { background: #252538; }
+
+    /* Error message */
+    #error-msg {
+      display: none;
+      background: #2a1010;
+      border: 1px solid #DC3C3C;
+      color: #DC3C3C;
+      padding: 10px 16px;
+      border-radius: 6px;
+      margin-bottom: 20px;
+      font-size: 13px;
+    }
+
+    /* Summary cards */
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 14px;
+      margin-bottom: 28px;
+    }
+    .card {
+      background: #16161E;
+      border: 1px solid #1E1E2A;
+      border-radius: 10px;
+      padding: 18px 20px;
+    }
+    .card-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: #888899;
+      margin-bottom: 8px;
+    }
+    .card-value {
+      font-size: 32px;
+      font-weight: 700;
+    }
+    #card-total .card-value   { color: #E0E0E8; }
+    #card-running .card-value { color: #00DC64; }
+    #card-cooldown .card-value { color: #FFD200; }
+    #card-finished .card-value { color: #DC3C3C; }
+
+    /* Table wrapper */
+    .table-wrapper {
+      overflow-x: auto;
+      border-radius: 10px;
+      border: 1px solid #1E1E2A;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+    thead tr {
+      background: #16161E;
+    }
+    th {
+      text-align: left;
+      padding: 12px 14px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: #888899;
+      font-weight: 600;
+      white-space: nowrap;
+      border-bottom: 1px solid #1E1E2A;
+    }
+    tbody tr {
+      border-bottom: 1px solid #1A1A24;
+      transition: background 0.1s;
+    }
+    tbody tr:last-child { border-bottom: none; }
+    tbody tr:hover { background: #131318; }
+    td {
+      padding: 12px 14px;
+      vertical-align: top;
+    }
+
+    /* Status badge */
+    .badge {
+      display: inline-block;
+      padding: 3px 9px;
+      border-radius: 20px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge-running  { background: #00DC6422; color: #00DC64; border: 1px solid #00DC6444; }
+    .badge-cooldown { background: #FFD20022; color: #FFD200; border: 1px solid #FFD20044; }
+    .badge-so       { background: #DC3C3C22; color: #DC3C3C; border: 1px solid #DC3C3C44; }
+    .badge-equity   { background: #1E96FF22; color: #1E96FF; border: 1px solid #1E96FF44; }
+
+    /* Online dot */
+    .online-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    .dot-online  { background: #00DC64; box-shadow: 0 0 5px #00DC6480; }
+    .dot-offline { background: #DC3C3C; }
+    .online-label { font-size: 11px; vertical-align: middle; }
+
+    /* Account cell */
+    .account-cell { min-width: 200px; }
+    .acct-id   { font-weight: 700; color: #E0E0E8; font-size: 13px; margin-bottom: 3px; }
+    .acct-name { color: #AAAABC; font-size: 12px; margin-bottom: 2px; }
+    .acct-meta { color: #666677; font-size: 11px; line-height: 1.6; }
+    .acct-stats { margin-top: 5px; font-size: 12px; color: #AAAABC; }
+
+    /* Duration */
+    .duration { color: #888899; font-size: 12px; white-space: nowrap; }
+
+    /* Reset button */
+    .btn-reset {
+      background: #FFD200;
+      color: #0F0F14;
+      border: none;
+      cursor: pointer;
+      padding: 4px 10px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: opacity 0.15s;
+    }
+    .btn-reset:hover { opacity: 0.85; }
+
+    .empty-row td {
+      text-align: center;
+      color: #666677;
+      padding: 32px;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <h1>SyncEA Dashboard</h1>
+    <div class="header-right">
+      <span id="last-updated">Last updated: --:--:--</span>
+      <button id="btn-refresh">&#10227; Refresh</button>
+    </div>
+  </div>
+
+  <div id="error-msg"></div>
+
+  <div class="cards">
+    <div class="card" id="card-total">
+      <div class="card-label">Total Pairs</div>
+      <div class="card-value">-</div>
+    </div>
+    <div class="card" id="card-running">
+      <div class="card-label">Running</div>
+      <div class="card-value">-</div>
+    </div>
+    <div class="card" id="card-cooldown">
+      <div class="card-label">Cooldown</div>
+      <div class="card-value">-</div>
+    </div>
+    <div class="card" id="card-finished">
+      <div class="card-label">Finished</div>
+      <div class="card-value">-</div>
+    </div>
+  </div>
+
+  <div class="table-wrapper">
+    <table id="pairs-table">
+      <thead>
+        <tr>
+          <th>Status</th>
+          <th>Master</th>
+          <th>Slave</th>
+          <th>Started</th>
+          <th>Duration</th>
+          <th>Finish Reason</th>
+          <th>Cooldown / Available</th>
+          <th>Aksi</th>
+        </tr>
+      </thead>
+      <tbody id="pairs-tbody">
+        <tr class="empty-row"><td colspan="8">Memuat data...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <script>
+    function formatDuration(startedAt, finishedAt) {
+      const start = new Date(startedAt);
+      const end   = finishedAt ? new Date(finishedAt) : new Date();
+      let diff = Math.floor((end - start) / 1000);
+      if (diff < 0) diff = 0;
+      const d = Math.floor(diff / 86400);
+      const h = Math.floor((diff % 86400) / 3600);
+      const m = Math.floor((diff % 3600) / 60);
+      const parts = [];
+      if (d > 0) parts.push(d + 'd');
+      if (h > 0) parts.push(h + 'h');
+      parts.push(m + 'm');
+      return parts.join(' ');
+    }
+
+    function formatTime(isoStr) {
+      if (!isoStr) return '-';
+      try {
+        const d = new Date(isoStr);
+        return d.toLocaleString('id-ID', { timeZone: 'UTC', hour12: false })
+          .replace(',', '') + ' UTC';
+      } catch (e) { return isoStr; }
+    }
+
+    function onlineBadge(online) {
+      const cls  = online ? 'dot-online' : 'dot-offline';
+      const text = online ? 'Online' : 'Offline';
+      return `<span class="online-dot ${cls}"></span><span class="online-label">${text}</span>`;
+    }
+
+    function accountCell(acct) {
+      return `
+        <div class="account-cell">
+          <div class="acct-id">${acct.account_id || '-'}</div>
+          <div class="acct-name">${acct.account_name || '-'}</div>
+          <div class="acct-meta">
+            ${acct.broker ? acct.broker + '<br>' : ''}
+            ${acct.broker_server ? acct.broker_server + '<br>' : ''}
+            ${acct.ip_address ? 'IP: ' + acct.ip_address + '<br>' : ''}
+            ${acct.symbol ? 'Symbol: ' + acct.symbol : ''}
+          </div>
+          <div class="acct-stats">
+            Lot: ${(acct.total_lot || 0).toFixed(2)} &nbsp;|&nbsp; Equity: ${(acct.equity || 0).toFixed(2)}<br>
+            ${onlineBadge(acct.online)}
+          </div>
+        </div>`;
+    }
+
+    function statusBadge(status) {
+      switch (status) {
+        case 'running':        return '<span class="badge badge-running">Running</span>';
+        case 'cooldown':       return '<span class="badge badge-cooldown">Cooldown</span>';
+        case 'finished_so':    return '<span class="badge badge-so">Finished SO</span>';
+        case 'finished_equity':return '<span class="badge badge-equity">Finished Equity</span>';
+        default:               return `<span class="badge">${status}</span>`;
+      }
+    }
+
+    async function loadData() {
+      const errorEl = document.getElementById('error-msg');
+      try {
+        const resp = await fetch('/dashboard-data');
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+
+        errorEl.style.display = 'none';
+
+        document.querySelector('#card-total .card-value').textContent   = data.total;
+        document.querySelector('#card-running .card-value').textContent  = data.running;
+        document.querySelector('#card-cooldown .card-value').textContent = data.cooldown;
+        document.querySelector('#card-finished .card-value').textContent = data.finished;
+
+        const tbody = document.getElementById('pairs-tbody');
+        if (!data.pairs || data.pairs.length === 0) {
+          tbody.innerHTML = '<tr class="empty-row"><td colspan="8">Belum ada pair session.</td></tr>';
+        } else {
+          tbody.innerHTML = data.pairs.map(p => {
+            const cooldownInfo = p.status === 'cooldown'
+              ? `${p.cooldown_days}d / ${p.available_at || '-'}`
+              : (p.status === 'running' ? `${p.cooldown_days}d` : '-');
+
+            const finishReason = p.finish_reason
+              ? p.finish_reason.toUpperCase()
+              : '-';
+
+            const resetBtn = p.status === 'cooldown'
+              ? `<button class="btn-reset" onclick="resetCooldown('${p.master_id}','${p.slave_id}')">Reset Cooldown</button>`
+              : '';
+
+            return `<tr>
+              <td>${statusBadge(p.status)}</td>
+              <td>${accountCell(p.master)}</td>
+              <td>${accountCell(p.slave)}</td>
+              <td style="white-space:nowrap;font-size:12px;color:#AAAABC">${formatTime(p.started_at)}</td>
+              <td class="duration">${formatDuration(p.started_at, p.finished_at)}</td>
+              <td style="font-size:12px;color:#AAAABC">${finishReason}</td>
+              <td style="font-size:12px;color:#AAAABC">${cooldownInfo}</td>
+              <td>${resetBtn}</td>
+            </tr>`;
+          }).join('');
+        }
+
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, '0');
+        const mm = String(now.getMinutes()).padStart(2, '0');
+        const ss = String(now.getSeconds()).padStart(2, '0');
+        document.getElementById('last-updated').textContent = `Last updated: ${hh}:${mm}:${ss}`;
+
+      } catch (e) {
+        errorEl.textContent = 'Gagal memuat data: ' + e.message;
+        errorEl.style.display = 'block';
+      }
+    }
+
+    async function resetCooldown(masterId, slaveId) {
+      if (!confirm('Reset cooldown untuk pair ini?')) return;
+      try {
+        await fetch(`/pair-cooldown?master_id=${encodeURIComponent(masterId)}&slave_id=${encodeURIComponent(slaveId)}&cooldown_days=0`, { method: 'PATCH' });
+      } catch (e) {
+        // ignore error, reload anyway
+      }
+      loadData();
+    }
+
+    document.getElementById('btn-refresh').addEventListener('click', loadData);
+
+    loadData();
+    setInterval(loadData, 5000);
+  </script>
+</body>
+</html>

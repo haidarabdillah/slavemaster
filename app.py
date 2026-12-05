@@ -3,6 +3,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from datetime import datetime, timezone, timedelta
 import aiosqlite
+import os
 app = FastAPI(title="SyncEA Bridge")
 DB_PATH = "syncea.db"
 # ---------------------------------------------------------------------------

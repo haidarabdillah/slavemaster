@@ -14,7 +14,8 @@ Sistem sinkronisasi trading dua akun MT5 secara otomatis menggunakan arsitektur 
 6. [Fitur-Fitur](#fitur-fitur)
 7. [Siklus Hidup Pair](#siklus-hidup-pair)
 8. [Dashboard Monitor](#dashboard-monitor)
-9. [Troubleshooting](#troubleshooting)
+9. [Dashboard Web Monitor](#dashboard-web-monitor)
+10. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -74,9 +75,15 @@ MT5 → Tools → Options → Expert Advisors
 Tambahkan: http://YOUR_SERVER_IP:8000
 ```
 
-### 4. Pasang EA
+### 4. Nyalakan AutoTrading
+
+Pastikan tombol **AutoTrading** di toolbar MT5 sudah **ON (hijau)** sebelum EA dipasang. Jika tombol masih merah (off), EA akan menolak jalan.
+
+### 5. Pasang EA
 
 Drag EA ke chart di akun **Master** dan akun **Slave** masing-masing.
+
+> **Penting:** EA memeriksa status AutoTrading saat start (lihat [Guard AutoTrading](#guard-autotrading)). Jika tombol AutoTrading masih merah saat EA dipasang, muncul Alert `[SyncEA] AUTO TRADING OFF!...` dan EA tidak jalan (INIT_FAILED). Nyalakan AutoTrading lalu pasang ulang EA.
 
 ---
 
@@ -158,6 +165,33 @@ Pilihan: `Top Left`, `Top Right`, `Bottom Left`, `Bottom Right`.
 
 ---
 
+### Contoh Payload Ping (Teknis)
+
+Setiap interval ping, EA Master mengirim payload berikut ke `POST /ping-master`:
+
+```json
+{
+  "master_id": "111111",
+  "slave_id": "222222",
+  "master_position": "BUY",
+  "total_lot": 0.10,
+  "symbol": "XAUUSD",
+  "lot_multiplier": 10.0,
+  "equity": 3250.00,
+  "account_name": "John Doe",
+  "broker": "Exness Technologies Ltd",
+  "broker_server": "Exness-MT5Trial"
+}
+```
+
+Slave mengirim payload serupa ke `POST /ping-slave` (tanpa `master_position` dan `lot_multiplier`).
+
+- `account_name`, `broker`, `broker_server` — dikirim **otomatis** oleh EA (bukan input manual), diambil dari akun MT5 yang sedang login.
+- `ip_address` — **tidak dikirim EA**; direkam otomatis server-side dari alamat IP request.
+- EA versi lama tanpa field ini tetap diterima server (field bersifat opsional, default kosong).
+
+---
+
 ## Tabel Lot Multiplier
 
 Rumus: `Lot Multiplier = Contract Size Master ÷ Contract Size Slave`
@@ -189,6 +223,15 @@ Slave buka   : 1.00 × 0.1 = 0.10 lot XAUUSD = 10 oz ✓
 
 ### Copy Order Reverse (Otomatis)
 Master membuka BUY → Slave otomatis membuka SELL dengan lot yang sudah disesuaikan multiplier.
+
+### Info Akun Otomatis (account_name, broker, ip_address)
+EA otomatis mengirim `account_name` (AccountInfoString(ACCOUNT_NAME)), `broker` (ACCOUNT_COMPANY), dan `broker_server` (ACCOUNT_SERVER) setiap ping. Tidak ada input manual — semua diambil otomatis dari MT5. IP address direkam otomatis di server dari sumber request (`request.client.host`). Server tetap backward compatible: EA versi lama yang belum mengirim field ini tetap jalan normal.
+
+### Dashboard Web Monitor
+Server menyajikan dashboard web di `http://IP:8000/` — ringkasan semua pair, status online, dan tombol Reset Cooldown. Detail di bagian [Dashboard Web Monitor](#dashboard-web-monitor).
+
+### Guard AutoTrading di OnInit
+EA memeriksa tombol AutoTrading saat dipasang. Jika masih off (merah), EA menampilkan Alert dan menolak jalan. Detail di bagian [Troubleshooting](#ea-gagal-start-auto-trading-off).
 
 ### Close by Equity
 Jika equity salah satu akun mencapai `InpTargetEquity`, semua posisi dan pending order ditutup otomatis. Setelah trigger, pair dianggap selesai dan cooldown dimulai.
@@ -311,6 +354,79 @@ Ganti ID atau tunggu.
 
 ---
 
+## Dashboard Web Monitor
+
+Selain panel di chart MT5 (Dashboard Monitor di atas), server bridge juga menyajikan dashboard web yang bisa dibuka dari browser mana pun.
+
+### Menjalankan
+
+Server dan dashboard berjalan dari proses yang sama:
+
+```bash
+uvicorn app:app --host 0.0.0.0 --port 8000
+```
+
+Lalu buka di browser: `http://YOUR_IP:8000/`
+
+> **Catatan:** File `dashboard.html` harus berada di direktori yang sama dengan `app.py`.
+
+### Fitur
+
+- **Kartu ringkasan** — jumlah total pair, running, cooldown, dan finished
+- **Tabel semua pair** — ID Master & Slave, nama akun (`account_name`), broker, broker server, IP address, symbol, lot, equity, waktu ping terakhir
+- **Badge status** — `Running`, `Cooldown`, `Finished (SO)`, `Finished (Equity)`, plus badge online/offline per akun
+- **Auto-refresh** — data diperbarui otomatis setiap 5 detik
+- **Tombol Reset Cooldown** — mengatur ulang cooldown pair menjadi 0 hari langsung dari dashboard (memanggil `PATCH /pair-cooldown?cooldown_days=0`)
+
+### Endpoint Dashboard
+
+| Method | Endpoint | Fungsi |
+|--------|----------|--------|
+| `GET` | `/` | Menyajikan halaman `dashboard.html` (dark theme) |
+| `GET` | `/dashboard-data` | JSON semua pair session: status (running/cooldown/finished_so/finished_equity), data lengkap Master & Slave, summary counts |
+| `PATCH` | `/pair-cooldown` | Ubah cooldown pair (dipakai tombol Reset Cooldown, `cooldown_days=0`) |
+
+Contoh response `GET /dashboard-data` (ringkas):
+
+```json
+{
+  "pairs": [
+    {
+      "master_id": "111111",
+      "slave_id": "222222",
+      "status": "running",
+      "master": {
+        "account_name": "John Doe",
+        "broker": "Exness Technologies Ltd",
+        "broker_server": "Exness-MT5Trial",
+        "ip_address": "1.2.3.4",
+        "symbol": "XAUUSD",
+        "total_lot": 0.10,
+        "equity": 3250.00,
+        "online": true
+      },
+      "slave": { "...": "..." }
+    }
+  ],
+  "total": 1,
+  "running": 1,
+  "cooldown": 0,
+  "finished": 0
+}
+```
+
+### Reset Cooldown dari Dashboard
+
+Klik tombol **Reset Cooldown** pada baris pair yang cooldown. Setara dengan:
+
+```bash
+PATCH http://SERVER:8000/pair-cooldown?master_id=111111&slave_id=222222&cooldown_days=0
+```
+
+Pair langsung bisa digunakan lagi setelah EA di-restart.
+
+---
+
 ## Troubleshooting
 
 ### EA gagal start: "Symbol tidak ditemukan"
@@ -318,6 +434,21 @@ Pastikan nama symbol (`InpMasterSymbol` / `InpSlaveSymbol`) sama persis dengan y
 
 ### EA gagal start: "Target Equity tidak boleh <= Equity saat ini"
 Isi `InpTargetEquity` dengan nilai yang lebih besar dari equity akun saat ini, atau isi `0` untuk menonaktifkan fitur ini.
+
+### EA gagal start: "AUTO TRADING OFF"
+Saat EA dipasang, tombol **AutoTrading** di toolbar MT5 masih off (merah). EA menampilkan Alert `[SyncEA] AUTO TRADING OFF! Aktifkan tombol AutoTrading (merah) lalu pasang ulang EA.` dan menolak jalan (INIT_FAILED).
+
+Solusi:
+1. Nyalakan tombol AutoTrading (menjadi hijau)
+2. Pasang ulang EA ke chart
+
+> Guard ini mencegah situasi di mana EA tampak jalan tapi tidak bisa menutup posisi (misal saat close all) karena auto trading mati.
+
+### Dashboard tidak tampil
+- Pastikan server berjalan (`uvicorn app:app --host 0.0.0.0 --port 8000`)
+- Pastikan `dashboard.html` ada di direktori yang sama dengan `app.py`
+- Pastikan port 8000 terbuka di firewall VPS
+- Buka `http://IP:8000/` (bukan `https://`) di browser
 
 ### Panel tampil "SYMBOL MISMATCH"
 Nilai `InpMasterSymbol` di EA Slave tidak sama dengan yang dilaporkan Master. Samakan nilai tersebut di kedua EA lalu restart.
