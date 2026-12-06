@@ -95,6 +95,32 @@ bool   g_pair_finished     = false;   // pair selesai — EA berhenti semua akti
 string g_finish_reason     = "";      // "so" atau "equity"
 bool   g_waiting_lot_zero  = false;   // menunggu lot = 0 setelah menerima SO event dari lawan
 
+// Deduplication: deal ticket yang sudah dilaporkan ke server (cegah duplicate report)
+ulong  g_reported_deals[];
+int    g_reported_deals_count = 0;
+
+bool IsDealReported(ulong deal_ticket)
+{
+   for(int i = 0; i < g_reported_deals_count; i++)
+      if(g_reported_deals[i] == deal_ticket) return true;
+   return false;
+}
+void MarkDealReported(ulong deal_ticket)
+{
+   // Simpan maksimal 500 deal terakhir, geser jika penuh
+   if(g_reported_deals_count >= 500)
+   {
+      for(int i = 0; i < 499; i++) g_reported_deals[i] = g_reported_deals[i+1];
+      g_reported_deals[499] = deal_ticket;
+   }
+   else
+   {
+      ArrayResize(g_reported_deals, g_reported_deals_count + 1);
+      g_reported_deals[g_reported_deals_count] = deal_ticket;
+      g_reported_deals_count++;
+   }
+}
+
 // Cache data panel — diisi saat ping, dibaca saat draw
 string g_my_role_str       = "";
 string g_my_id             = "";
@@ -465,6 +491,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       if(trans.deal_type == DEAL_TYPE_BUY || trans.deal_type == DEAL_TYPE_SELL)
       {
          ulong deal_ticket = trans.deal;
+         if(IsDealReported(deal_ticket)) return;  // ← cegah duplicate
          if(HistoryDealSelect(deal_ticket))
          {
             ENUM_DEAL_ENTRY deal_entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
@@ -481,6 +508,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                   PrintFormat("[SyncEA] Order %s diabaikan — tidak sesuai konfigurasi Master (%s).", direction, config_dir);
                else
                {
+                  MarkDealReported(deal_ticket);  // ← tandai sebelum kirim
                   PrintFormat("[SyncEA] Order baru: %s %s %.2f lot @ %.5f | ticket: %I64u", direction, symbol, lot, price, ticket);
                   DoMasterReportOrder(symbol, direction, lot, price, (int)ticket);
                }
@@ -895,53 +923,87 @@ void DoSlaveExecuteOrder(const int pending_id, const string symbol,
 {
    ENUM_ORDER_TYPE order_type = (direction == "BUY") ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
 
-   double slave_lot = NormalizeDouble(master_lot * InpLotMultiplier, 2);
-   double min_lot   = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
-   double max_lot   = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
-   double step      = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
-   if(slave_lot <= 0) slave_lot = min_lot;
-   slave_lot = MathMax(min_lot, MathMin(max_lot, slave_lot));
-   slave_lot = NormalizeDouble(MathRound(slave_lot / step) * step, 2);
+   double min_lot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MIN);
+   double max_lot = SymbolInfoDouble(symbol, SYMBOL_VOLUME_MAX);
+   double step    = SymbolInfoDouble(symbol, SYMBOL_VOLUME_STEP);
 
-   double exec_lot = slave_lot;
-   int    n        = 1;
-   if(InpSplitEnable && InpSplitLot > 0 && InpSplitLot < slave_lot)
+   // Hitung slave_lot: kalikan multiplier lalu bulatkan ke step broker — SEKALI saja
+   double slave_lot = master_lot * InpLotMultiplier;
+   slave_lot = MathRound(slave_lot / step) * step;             // snap ke step
+   slave_lot = MathMax(min_lot, MathMin(max_lot, slave_lot));  // clamp min/max
+   slave_lot = NormalizeDouble(slave_lot, 2);                  // bulatkan desimal
+
+   if(slave_lot <= 0)
    {
-      exec_lot = InpSplitLot;
-      n        = (int)MathFloor(slave_lot / InpSplitLot);
-      PrintFormat("[SyncEA] Split: %d x %.2f lot", n, exec_lot);
+      PrintFormat("[SyncEA] Pending #%d dilewati: slave_lot=0 (master_lot=%.2f multiplier=%.2f)",
+                  pending_id, master_lot, InpLotMultiplier);
+      return; // jangan confirm — lot tidak valid, margin tidak cukup dianggap skip
    }
 
-   int ok_count = 0;
-   trade.SetAsyncMode(false); // sync saat open agar ResultOrder() valid untuk konfirmasi
+   // Siapkan daftar order: split atau single
+   double lots[];
+   int    n = 1;
+   if(InpSplitEnable && InpSplitLot > 0 && InpSplitLot < slave_lot)
+   {
+      // Bagi slave_lot menjadi potongan InpSplitLot, sisa masuk order terakhir
+      int    full  = (int)MathFloor(slave_lot / InpSplitLot);
+      double rem   = NormalizeDouble(slave_lot - full * InpSplitLot, 2);
+      n = full + (rem >= min_lot ? 1 : 0);
+      ArrayResize(lots, n);
+      for(int i = 0; i < full; i++) lots[i] = InpSplitLot;
+      if(rem >= min_lot) lots[full] = rem;
+      PrintFormat("[SyncEA] Split: %d order (%.2f lot total)", n, slave_lot);
+   }
+   else
+   {
+      ArrayResize(lots, 1);
+      lots[0] = slave_lot;
+   }
+
+   int    ok_count   = 0;
+   int    fail_count = 0;
+   ulong  last_ticket = 0;
+   trade.SetAsyncMode(false); // sync agar ResultOrder() valid
    for(int i = 0; i < n; i++)
    {
       double price = (order_type == ORDER_TYPE_BUY)
                      ? SymbolInfoDouble(symbol, SYMBOL_ASK)
                      : SymbolInfoDouble(symbol, SYMBOL_BID);
-      if(trade.PositionOpen(symbol, order_type, exec_lot, price, 0, 0,
+      if(trade.PositionOpen(symbol, order_type, lots[i], price, 0, 0,
                             StringFormat("SyncEA #%d [%d/%d]", pending_id, i+1, n)))
       {
          ok_count++;
+         last_ticket = trade.ResultOrder();
          PrintFormat("[SyncEA] %d/%d: %s %s %.2f @ %.5f ticket:%I64u",
-                     i+1, n, direction, symbol, exec_lot, price, trade.ResultOrder());
+                     i+1, n, direction, symbol, lots[i], price, last_ticket);
       }
       else
-         PrintFormat("[SyncEA] Gagal %d/%d: %d %s",
-                     i+1, n, trade.ResultRetcode(), trade.ResultRetcodeDescription());
+      {
+         fail_count++;
+         PrintFormat("[SyncEA] GAGAL %d/%d: retcode=%d %s | lot=%.2f",
+                     i+1, n, trade.ResultRetcode(),
+                     trade.ResultRetcodeDescription(), lots[i]);
+      }
    }
+   trade.SetAsyncMode(true);
 
-   if(ok_count > 0)
+   // Confirm HANYA jika SEMUA order berhasil — jika ada yang gagal (margin dll),
+   // pending dibiarkan agar tidak ter-mark executed dengan lot yang salah
+   if(ok_count == n && fail_count == 0)
    {
       string payload = StringFormat("{\"pending_id\":%d,\"slave_id\":\"%s\",\"slave_ticket\":%I64u}",
-                                    pending_id, InpSlaveID, trade.ResultOrder());
+                                    pending_id, InpSlaveID, last_ticket);
       string resp;
       if(DoPost(InpBaseUrl + "/order-confirm", payload, resp) == 200)
          PrintFormat("[SyncEA] Konfirmasi OK. %d/%d order berhasil.", ok_count, n);
       else
-         PrintFormat("[SyncEA] Gagal konfirmasi. HTTP error.");
+         PrintFormat("[SyncEA] Gagal konfirmasi HTTP.");
    }
-   trade.SetAsyncMode(true); // kembalikan ke async untuk close
+   else if(fail_count > 0)
+   {
+      PrintFormat("[SyncEA] ⚠ %d/%d order GAGAL — pending #%d TIDAK dikonfirmasi. Cek margin/broker.",
+                  fail_count, n, pending_id);
+   }
 }
 
 void DoReportPairFinished(const string finish_reason)
