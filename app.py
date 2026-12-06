@@ -269,6 +269,15 @@ async def ping_master(payload: PingPayload, request: Request):
                              payload.account_name, payload.broker, payload.broker_server,
                              ip_address)
         await ensure_session(db, payload.master_id, payload.slave_id)
+        # Jika session aktif belum punya master_equity_start, isi sekarang
+        await db.execute("""
+            UPDATE pair_sessions
+            SET master_equity_start = ?
+            WHERE master_id = ? AND slave_id = ?
+              AND finished_at IS NULL
+              AND master_equity_start = 0.0
+        """, (payload.equity, payload.master_id, payload.slave_id))
+        await db.commit()
         slave = await get_account(db, payload.slave_id)
     slave_info = None
     if slave:
@@ -314,6 +323,15 @@ async def ping_slave(payload: SlavePayload, request: Request):
                              payload.symbol, 1.0, payload.equity,
                              payload.account_name, payload.broker, payload.broker_server,
                              ip_address)
+        # Jika session aktif belum punya slave_equity_start, isi sekarang
+        await db.execute("""
+            UPDATE pair_sessions
+            SET slave_equity_start = ?
+            WHERE master_id = ? AND slave_id = ?
+              AND finished_at IS NULL
+              AND slave_equity_start = 0.0
+        """, (payload.equity, payload.master_id, payload.slave_id))
+        await db.commit()
         master = await get_account(db, payload.master_id)
     if not master:
         return {
