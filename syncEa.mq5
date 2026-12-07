@@ -54,6 +54,9 @@ input double                InpTargetEquity     = 0.0;                     // Ta
 input group "=== Panel Monitor ==="
 input ENUM_PANEL_CORNER     InpPanelCorner      = CORNER_TL;               // Posisi Panel
 
+input group "=== Close Trigger ==="
+input bool InpCloseAnyTrigger = false; // Trigger lawan close saat posisi di symbol ini ditutup (apapun alasannya)
+
 // ---------------------------------------------------------------------------
 // Konstanta Panel
 // ---------------------------------------------------------------------------
@@ -90,6 +93,7 @@ input ENUM_PANEL_CORNER     InpPanelCorner      = CORNER_TL;               // Po
 CTrade trade;
 string g_slave_position    = "";
 bool   g_closing_by_event  = false;
+bool   g_so_sent           = false;   // flag: SO event sudah dikirim untuk session ini
 bool   g_equity_target_hit = false;
 bool   g_pair_finished     = false;   // pair selesai — EA berhenti semua aktivitas
 string g_finish_reason     = "";      // "so" atau "equity"
@@ -421,8 +425,7 @@ int OnInit()
    g_partner_pos    = "...";
    DrawPanel();
 
-   EventSetTimer(InpTimerSec);
-   PrintFormat("[SyncEA] v2.0 | %s | Master: %s | Slave: %s | MasterSym: %s | SlaveSym: %s",
+   EventSetTimer(InpTimerSec);   PrintFormat("[SyncEA] v2.0 | %s | Master: %s | Slave: %s | MasterSym: %s | SlaveSym: %s",
                EnumToString(InpRole), InpMasterID, InpSlaveID, InpMasterSymbol, InpSlaveSymbol);
    return INIT_SUCCEEDED;
 }
@@ -457,6 +460,7 @@ void OnTimer()
          g_pair_finished    = true;
          g_finish_reason    = "so";
          g_waiting_lot_zero = false;
+         g_so_sent          = false;
          DrawPanelFinished("so");
       }
       return;
@@ -486,13 +490,14 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                         const MqlTradeRequest     &request,
                         const MqlTradeResult      &result)
 {
+   // Blok 1: Master report order baru ke server (hanya ENTRY_IN, hanya sesuai konfigurasi)
+   // Deduplication di sini TIDAK boleh pakai return — agar Blok 2 (SO detection) tetap jalan
    if(InpRole == ROLE_MASTER && trans.type == TRADE_TRANSACTION_DEAL_ADD)
    {
       if(trans.deal_type == DEAL_TYPE_BUY || trans.deal_type == DEAL_TYPE_SELL)
       {
          ulong deal_ticket = trans.deal;
-         if(IsDealReported(deal_ticket)) return;  // ← cegah duplicate
-         if(HistoryDealSelect(deal_ticket))
+         if(!IsDealReported(deal_ticket) && HistoryDealSelect(deal_ticket))
          {
             ENUM_DEAL_ENTRY deal_entry = (ENUM_DEAL_ENTRY)HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
             if(deal_entry == DEAL_ENTRY_IN)
@@ -508,7 +513,7 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
                   PrintFormat("[SyncEA] Order %s diabaikan — tidak sesuai konfigurasi Master (%s).", direction, config_dir);
                else
                {
-                  MarkDealReported(deal_ticket);  // ← tandai sebelum kirim
+                  MarkDealReported(deal_ticket);
                   PrintFormat("[SyncEA] Order baru: %s %s %.2f lot @ %.5f | ticket: %I64u", direction, symbol, lot, price, ticket);
                   DoMasterReportOrder(symbol, direction, lot, price, (int)ticket);
                }
@@ -517,6 +522,8 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       }
    }
 
+   // Blok 2: SO detection — berlaku untuk master DAN slave
+   // !g_closing_by_event: cegah ping-pong (pihak yang close karena event tidak kirim balik)
    if(!g_closing_by_event && trans.type == TRADE_TRANSACTION_DEAL_ADD)
    {
       ulong deal_ticket = trans.deal;
@@ -524,13 +531,26 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       {
          ENUM_DEAL_ENTRY  deal_entry  = (ENUM_DEAL_ENTRY) HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
          ENUM_DEAL_REASON deal_reason = (ENUM_DEAL_REASON)HistoryDealGetInteger(deal_ticket, DEAL_REASON);
+         string deal_symbol = HistoryDealGetString(deal_ticket, DEAL_SYMBOL);
+         string my_symbol   = (InpRole == ROLE_MASTER) ? InpMasterSymbol : InpSlaveSymbol;
 
-         if(deal_entry == DEAL_ENTRY_OUT && deal_reason == DEAL_REASON_SO)
+         if(deal_entry == DEAL_ENTRY_OUT)
          {
             string my_id   = (InpRole == ROLE_MASTER) ? InpMasterID : InpSlaveID;
             string pair_id = (InpRole == ROLE_MASTER) ? InpSlaveID  : InpMasterID;
-            PrintFormat("[SyncEA] STOP OUT #%I64u @ %.5f | Kirim event ke lawan (%s)", trans.position, trans.price, pair_id);
-            DoReportSO(my_id, pair_id, trans.symbol, trans.price);
+
+            bool is_so      = (deal_reason == DEAL_REASON_SO);
+            bool is_trigger = (InpCloseAnyTrigger && StringUpper(deal_symbol) == StringUpper(my_symbol));
+
+            if((is_so || is_trigger) && !g_so_sent)
+            {
+               string reason_str = is_so ? "SO standar" : "CloseAnyTrigger";
+               PrintFormat("[SyncEA] STOP OUT #%I64u @ %.5f | %s | Kirim event ke lawan (%s)",
+                           trans.position, trans.price, reason_str, pair_id);
+               DoReportSO(my_id, pair_id, trans.symbol, trans.price);
+               g_so_sent          = true;
+               g_waiting_lot_zero = true;
+            }
          }
       }
    }
@@ -910,7 +930,17 @@ void DoSlaveCheckPending()
             if(!ready)
                PrintFormat("[SyncEA] Pending #%d menunggu delay %.1f/%.1f pips", pid, diff/pip, (double)InpDelayPips);
          }
-         if(ready) DoSlaveExecuteOrder(pid, InpSlaveSymbol, sdir, lot);
+         if(ready)
+         {
+            // Cek margin sebelum eksekusi — kalau tidak cukup, skip semua pending
+            double free_margin  = AccountInfoDouble(ACCOUNT_FREEMARGIN);
+            if(free_margin <= 0.0)
+            {
+               PrintFormat("[SyncEA] ⚠ Free margin %.2f — skip semua pending.", free_margin);
+               break;
+            }
+            DoSlaveExecuteOrder(pid, InpSlaveSymbol, sdir, lot);
+         }
       }
 
       pos = oe + 1;
@@ -980,9 +1010,15 @@ void DoSlaveExecuteOrder(const int pending_id, const string symbol,
       else
       {
          fail_count++;
+         uint retcode = trade.ResultRetcode();
          PrintFormat("[SyncEA] GAGAL %d/%d: retcode=%d %s | lot=%.2f",
-                     i+1, n, trade.ResultRetcode(),
-                     trade.ResultRetcodeDescription(), lots[i]);
+                     i+1, n, retcode, trade.ResultRetcodeDescription(), lots[i]);
+         // Margin tidak cukup — hentikan loop, tidak perlu coba order berikutnya
+         if(retcode == TRADE_RETCODE_REJECT || retcode == TRADE_RETCODE_NO_MONEY)
+         {
+            PrintFormat("[SyncEA] Margin tidak cukup (retcode=%d) — stop eksekusi pending #%d.", retcode, pending_id);
+            break;
+         }
       }
    }
    trade.SetAsyncMode(true);
