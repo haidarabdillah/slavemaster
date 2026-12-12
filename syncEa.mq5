@@ -999,8 +999,7 @@ void DoSlaveExecuteOrder(const int pending_id, const string symbol,
       double price = (order_type == ORDER_TYPE_BUY)
                      ? SymbolInfoDouble(symbol, SYMBOL_ASK)
                      : SymbolInfoDouble(symbol, SYMBOL_BID);
-      if(trade.PositionOpen(symbol, order_type, lots[i], price, 0, 0,
-                            StringFormat("SyncEA #%d [%d/%d]", pending_id, i+1, n)))
+      if(trade.PositionOpen(symbol, order_type, lots[i], price, 0, 0, ""))
       {
          ok_count++;
          last_ticket = trade.ResultOrder();
